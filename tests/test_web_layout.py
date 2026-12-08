@@ -101,6 +101,24 @@ def test_生命周期卡片的关键节点齐全():
         assert f'id="{eid}"' in html, f"缺少 #{eid}"
 
 
+def test_esc_必须转义引号():
+    """`esc()` 被用在**属性内插值**上（`title="${esc(x)}"` 等十余处）。
+
+    不转义 `"` 时，内容里一个引号就能闭合属性、注入事件处理器 —— 数据源包括
+    会话标题（用户说的第一句话）与蒸馏记忆正文（LLM 从对话提炼）。而注入的
+    脚本与面板**同源**，`_same_site_guard` 拦不住它，可直接调删除/回滚接口。
+
+    所以这条守的是「escaping 函数定义里必须同时出现两个引号转义」——
+    文本位置多转义两个字符无副作用（`&quot;` 仍渲染成 `"`）。
+    """
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    at = html.find("const esc = s=>")
+    assert at >= 0, "找不到 esc 定义"
+    body = html[at:at + 400]
+    assert "&quot;" in body, "esc 必须转义双引号（属性内插值的 XSS 面）"
+    assert "&#39;" in body, "esc 必须转义单引号"
+
+
 def test_视图顺序与标签顺序一致():
     """标签栏顺序（会话/记忆/知识库/设置）应与 DOM 中视图顺序一致，
     否则键盘与读屏顺序跟视觉顺序对不上。"""

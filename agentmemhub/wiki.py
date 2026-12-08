@@ -799,17 +799,23 @@ def _resolve_dirty(a1: dict, a2: dict, *, full: bool) -> tuple[set, set, str]:
     """
     import wiki_compile
 
+    # ⚠️ 优先用**未截断**的清单（2026-12-08 修）：`dirty_sessions` 被
+    # `_LIST_CAP=200` 截断，只适合展示；拿它当工作清单时，第 201 个起的脏会话
+    # 会被漏编，而收尾的 `build_manifest` 是全库快照 ⇒ 它们被记成"已编译"，
+    # 页面永远停在旧内容且再也不会被判脏。旧 manifest 没有该字段时回落截断版。
+    def _dirty_of(stage: dict) -> dict:
+        return (stage.get("dirty_sessions_all")
+                or stage.get("dirty_sessions") or {})
+
     dirty: set = set()
-    for sess in ((a1.get("stages") or {}).get("l1", {})
-                 .get("dirty_sessions") or {}):
+    for sess in _dirty_of((a1.get("stages") or {}).get("l1", {})):
         s, _, c = str(sess).partition("/")
         if s and c:
             dirty.add((s, c))
 
     stale: set = set()
     if not dirty and not full:
-        for key in ((a2.get("stages") or {}).get("l2", {})
-                    .get("dirty_sessions") or {}):
+        for key in _dirty_of((a2.get("stages") or {}).get("l2", {})):
             s, _, c = str(key).partition("/")
             if s and c:
                 stale.add(wiki_compile._out_stem(s, c) + ".md")

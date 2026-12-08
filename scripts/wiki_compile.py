@@ -743,18 +743,29 @@ def compile_all(db: Path, out_dir: Path, *, workers: int = 0, limit: int = 0,
           seconds=round(time.time() - t0, 1),
           call_seconds=round(_u.get("seconds", 0.0), 1), usage=_u)
 
-    # 编译清单：记录本次输入快照（id → content_hash + 会话归属）。
-    # 这是 wiki 与 RAG 库对齐的锚 —— 没有它，库后来发生了什么变更 wiki 无从得知
-    # （实测：编译后库改写了 688 条内容、恢复了 163 条输入，wiki 全部无感知）。
-    # 补跑（only 非空）也会走到这里：快照是全库口径，补跑后仍然准确。
+    # 编译清单：记录本次**实际编译成了什么**（不是"库里现在有什么"）。
+    # ⚠️ 这里必须带剔除（2026-12-08 修）：本函数同时是 `wiki.update()` 的 L1 阶段
+    # 与独立 CLI（`--all` / `--retry-failed`）的入口。写成全库快照时，**补跑仍失败**
+    # 的会话会被记进新基线 → 下一次 align 认为"已编译"，这批脏数据永久不再重编
+    # （`build_manifest` 的 docstring 明确警告过这一点）。
+    # `wiki.update()` 之后会再写一次带同样剔除的清单，两者口径一致。
     try:
         from agentmemhub import wiki_manifest as wm
-        mf = wm.build_manifest("l1", db)
+        bad_sessions = {(r.get("source"), r.get("cid")) for r in bad}
+        failed_ids: set[int] = set()
+        for r in results:
+            failed_ids.update(r.get("failed_ids") or [])
+        mf = wm.build_manifest("l1", db, drop_sessions=bad_sessions,
+                               drop_ids=failed_ids)
         wm.write_manifest(wm.manifest_path(out_dir, "l1"), mf)
-        print("\n编译清单已写：%s（输入 %d 条）" % (wm.manifest_path(out_dir, "l1"),
-                                                  mf["n_inputs"]))
+        print("\n编译清单已写：%s（输入 %d 条%s）"
+              % (wm.manifest_path(out_dir, "l1"), mf["n_inputs"],
+                 ("；已剔除 %d 个失败会话 / %d 条失败组的输入"
+                  % (len(bad_sessions), len(failed_ids)))
+                 if (bad_sessions or failed_ids) else ""))
         _wlog(event="manifest", script="wiki_compile", stage="l1",
-              n_inputs=mf["n_inputs"])
+              n_inputs=mf["n_inputs"], dropped_sessions=len(bad_sessions),
+              dropped_ids=len(failed_ids))
     except Exception as e:                      # 旁路：清单失败不碰编译产物
         print("⚠️ 编译清单写入失败（不影响产物）：%s: %s" % (type(e).__name__, e))
     return results

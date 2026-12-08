@@ -1199,7 +1199,14 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   const $$ = (s,r=document)=>[...r.querySelectorAll(s)];
   const el = (t,c,html)=>{ const e=document.createElement(t); if(c) e.className=c; if(html!=null) e.innerHTML=html; return e; };
   const fmtNum = n=> (n||0).toLocaleString('en-US');
-  const esc = s=> (s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'));
+  // ⚠️ 必须转义引号：这个函数被用在**属性内插值**上（`title="${esc(x)}"`、
+  // `value="${esc(x)}"`、`data-source="${esc(x)}"` 等十余处），只转 `& < >`
+  // 时内容里一个 `"` 就能闭合属性并注入事件处理器。数据源包括会话标题
+  // （用户说的第一句话）与蒸馏记忆正文（LLM 从对话提炼）—— 而面板与脚本
+  // **同源**，`_same_site_guard` 拦不住它，能直接调删除/回滚类接口。
+  // 文本位置多转义这两个字符无副作用（`&quot;` 仍渲染成 `"`）。
+  const esc = s=> (s==null?'':String(s).replace(/[&<>"']/g,
+    c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
   const fmtTime = ts=>{ if(!ts) return '—'; const d=new Date(ts*1000); const p=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
   const relTime = ts=>{ if(!ts) return '—'; const diff=Date.now()/1000-ts; if(diff<60)return Math.max(1,Math.round(diff))+'秒前'; if(diff<3600)return Math.round(diff/60)+'分钟前'; if(diff<86400)return Math.round(diff/3600)+'小时前'; if(diff<2592000)return Math.round(diff/86400)+'天前'; return fmtTime(ts).slice(0,10); };
   // 检测系统注入消息（某些 Agent 把系统指令存为 role='user'/'assistant'，需区别渲染）
@@ -3293,7 +3300,13 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       const d = await opsFetch('/api/wiki/pending/drop', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ids, mode, confirm: hard, out: opsDirs().l1})});
-      toast(d && d.ok === false ? ('未处理：' + (d.error || '未知')) : `已处理 ${ids.length} 条`);
+      // 后端 `wiki_pending.drop()` 的失败形状是 `{error: ...}`（**没有** `ok` 键），
+      // 成功是 `{dropped: n, rejected: [...]}`。旧判断 `d.ok === false` 恒为 false
+      // ⇒ 失败一律显示"已处理 N 条"（N 还是本地勾选数，不是真删掉的数）。
+      toast(d && d.error ? ('未处理：' + d.error)
+                         : `已处理 ${d && d.dropped != null ? d.dropped : ids.length} 条`
+                           + (d && d.rejected && d.rejected.length
+                              ? `（${d.rejected.length} 条被拒，见控制台）` : ''));
       OPS.sel.clear();
       loadOps();
     }catch(e){ toast('处理失败：' + e.message); }
@@ -3325,7 +3338,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       const d = await opsFetch('/api/wiki/pending/restore', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ids, out: opsDirs().l1})});
-      toast(d && d.ok === false ? ('未恢复：' + (d.error || '未知')) : `已恢复 ${ids.length} 条`);
+      // 同 drop：失败是 `{error: ...}`，成功是 `{restored: n}`（无 `ok` 键）
+      toast(d && d.error ? ('未恢复：' + d.error)
+                         : `已恢复 ${d && d.restored != null ? d.restored : ids.length} 条`);
       opsExitIgnored();
     }catch(e){ toast('恢复失败：' + e.message); }
   }
@@ -4131,7 +4146,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     }
     const params=new URLSearchParams();
     params.set('sources', incSrc.join(','));
-    if(incWs.length && incWs.length<allWs.length) params.set('workspaces', incWs.join(','));
+    // 后端参数名是 `workspace`（单数）；写成 `workspaces` 会被 FastAPI
+    // 当成未知查询参数**静默忽略** ⇒ 筛选不生效但界面仍显示"已选 N 个"。
+    if(incWs.length && incWs.length<allWs.length) params.set('workspace', incWs.join(','));
     // 时间段：自定义精确区间优先；否则近 N 天
     if(F.time==='custom' && F.dateFrom!=null){
       params.set('dateFrom', Math.floor(F.dateFrom));

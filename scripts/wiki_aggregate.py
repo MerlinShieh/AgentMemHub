@@ -2071,6 +2071,21 @@ def run(args) -> None:
                                partial=partial, fl=fl, dom_file=dom_file,
                                args=args, pages=pages, status=status,
                                scope_pages=getattr(args, "scope_pages", None))
+    # ⚠️ 中止后**绝不能往下走**（2026-12-08 修）：`finalize_outputs` 在覆盖率闸
+    # 判定"本轮不写盘"时返回空列表，但下面的 `build_manifest` 是**全库快照** ——
+    # 会把「全库输入 + 空域表 + 假的页数」写进 L2 基线。`wiki.update()` 检测到
+    # aborted 时只 `load_manifest` 保留"旧基线"，读到的却是这份刚被覆盖的坏基线
+    # ⇒ 之后 `align` 报"库未变化"，整批脏数据被永久掩盖；`domains:{}` 还会让
+    # 下一轮把所有 L1 文件当成新文件重新归域。
+    # 另外两个闸（`degrade_ratio` / `domain_missing`）本来就是 `return status`
+    # 早退，这里与之对齐。
+    if status.get("aborted"):
+        print("\n⚠️ 本轮已中止（%s）—— 不写编译基线，保留上一轮的锚点；"
+              "受影响输入下轮仍会被判成脏。"
+              % (status["aborted"],), flush=True)
+        _wlog(event="manifest_skipped", script="wiki_aggregate", stage="l2",
+              reason=status["aborted"])
+        return status
     # 报**本轮真正编译的页数**，不是合并后的域总页数：页级增量下两者不同
     # （2026-10-19 实测：只编 2 页，却因合并结果报成 203 页）。
     # 域总页数看 `status["pages_by_domain"]`。

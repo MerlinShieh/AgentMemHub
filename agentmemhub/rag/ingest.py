@@ -350,7 +350,10 @@ def run_ingest(
     rebuild: bool = False,
     log: logging.Logger | None = None,
 ) -> dict:
-    """增量摄取（rebuild=True 时清空索引全量重建）。返回汇总统计。
+    """增量摄取（`rebuild=True` 时重建会话投影）。返回汇总统计。
+
+    ⚠️ `rebuild` **不清** `memory` / `distilled` / `wiki` 三类投影 —— 它们没有
+    任何重建入口，删了就是不可逆的数据丢失（详见函数内注释）。
 
     model_id：指定用哪个模型嵌入（默认 active）。必须与 embedder 匹配——
     多模型编排（run_ingest_multi）时为每个模型分别指定。
@@ -374,9 +377,31 @@ def run_ingest(
             validate_source_schema(src)
 
             if rebuild:
-                log.info("rebuild requested: dropping units + %s", spec.vec_table)
-                drop_vec_table(idx, spec)
-                idx.execute("DELETE FROM units")
+                # ⚠️ **只清「能从源库重灌」的那部分投影**（2026-12-08 修）。
+                # `units` 里有三类没有任何重建入口：
+                #   · `source='memory'` —— MCP `memory_save` 的手写投影
+                #   · `role='distilled'` —— 蒸馏 S4 投影
+                #   · `source='wiki'`   —— 知识页投影
+                # 删了它们，正文只剩在 `distilled_memories.content` 里，
+                # `legacy_id`/`tags`/`origin`/`wiki_path` 全丢；而 `units` 是
+                # AUTOINCREMENT，重灌后 id 更大 ⇒ `unit_values`（⭐ 加权 / 归档
+                # 状态）、`unit_feedback`、`conv_scores` 全部变成**永久孤儿**
+                # （全仓没有孤儿清理）。手动 `--rebuild` 是修复手段，不该顺手
+                # 毁掉用户表过态的数据。
+                keep_src = ("memory", "wiki")
+                n_keep = idx.execute(
+                    "SELECT COUNT(*) FROM units WHERE source IN (?,?)"
+                    " OR role='distilled'", keep_src).fetchone()[0]
+                log.info("rebuild: 保留 %d 条不可重建投影（memory/distilled/wiki），"
+                         "其余会话投影清空重灌", n_keep)
+                # 向量表要按 `write.order` **逐个** drop：只 drop active 会让
+                # 其余模型留下按旧 rowid 存的向量（召回返回不存在的行，
+                # `search` 静默 continue，表现为"结果少一条"）。
+                for mid in settings.write_order:
+                    drop_vec_table(idx, settings.model(mid))
+                idx.execute(
+                    "DELETE FROM units WHERE source NOT IN (?,?)"
+                    " AND role<>'distilled'", keep_src)
                 idx.execute("DELETE FROM ingest_meta WHERE key='watermark'")
                 idx.commit()
             ensure_vec_table(idx, spec)

@@ -228,7 +228,11 @@ def diff_manifest(manifest: dict[str, Any], db_path: Path | str) -> dict[str, An
         "removed_missing": _cap(missing), "removed_reclassified": _cap(reclassified),
         "added_total": len(added), "changed_total": len(changed),
         "removed_total": len(removed),
+        # `dirty_sessions` 截断到 200，**只适合展示**（HTTP/CLI 输出别吐几千条）。
+        # 完整清单另存 `dirty_sessions_all`：`wiki.update` 要按它逐个重编会话，
+        # 用截断版会漏掉第 201 个之后的所有脏会话（2026-12-08 审计发现）。
         "dirty_sessions": dict(sorted(dirty.items())[:_LIST_CAP]),
+        "dirty_sessions_all": dict(sorted(dirty.items())),
         "dirty_session_total": len(dirty),
         "current_inputs": len(cur_inputs),
     }
