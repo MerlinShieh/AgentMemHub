@@ -82,8 +82,16 @@ def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
         return default
 
 
-def _trace_id(content: str, ts: int) -> str:
-    digest = hashlib.sha256(f"mcp|{ts}|{content}".encode("utf-8")).hexdigest()
+def _trace_id(content: str) -> str:
+    """内容锚：**同内容 ⇒ 同 id**（幂等的前提）。
+
+    ⚠️ 曾经把毫秒时间戳拼进哈希（`mcp|{ts}|{content}`）—— 那样每次调用都产生
+    新 id，`save_memory_trace` 按 `legacy_id` 的幂等检查**永远不命中**，同一内容
+    写两次就插两行 `units`（`src_id` 相同、`legacy_id` 不同）。后果：记忆报表
+    显示两条、归档只锁到其中一行（另一行仍被召回）。2026-12-08 审计发现。
+    `ts` 仍作为 `units.time` 使用（时间语义另有其列，不该混进幂等键）。
+    """
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return "mcp_" + digest[:16]
 
 
@@ -262,7 +270,7 @@ def _save(args: dict) -> str:
         source_project = session_origin.infer_active_project()
         project_origin_kind = "workspace" if source_project else "none"
     ts = int(time.time() * 1000)
-    tid = _trace_id(content, ts)
+    tid = _trace_id(content)
     # 直写索引库（进程内直调，无 bundle / HTTP 导入语义）。
     # 幂等靠 tid 落 legacy_id；多模型向量、tags、origin、初始分由 bridge 一次写完，
     # 因此不需要再补一次 embeddings/rebuild（旧路径靠它补向量）。

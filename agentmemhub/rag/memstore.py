@@ -150,16 +150,31 @@ def set_manual_value(
     value: float | None,
     *,
     ts: int | None = None,
+    commit: bool = True,
+    ensure: bool = True,
 ) -> dict:
     """用户手动加权：直接锁定该记忆的价值分（优先于自动聚合，且不随时间衰减）。
 
     value=None 表示清除手动设定，回到自动聚合值。越界值钳制到 [0,1]。
+
+    ⚠️ `commit=False` 是给**多步操作**用的：归档 = 召回层（本函数）+ wiki 层
+    （`distilled_memories.wiki_ignore_at`）两条 UPDATE，必须**一起成功或一起回滚**。
+    此前本函数内部自带 `with conn:` 会立即提交，于是 wiki 层失败时留下"召回已退、
+    wiki 没退"的半状态 —— 正是 `memory-lifecycle.md` §11.5 那个坑的翻版。
+    默认 True 保持既有调用方（面板 ⭐ / CLI weight）语义不变。
+
+    ⚠️ `ensure=False` 也是给多步操作用的：`ensure_memstore_schema()` 里有
+    `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE`，而 **DDL 会隐式提交**当前事务，
+    把调用方的 `SAVEPOINT` 一起冲掉（实测 `no such savepoint`）。调用方若已
+    提前迁移过 schema，就传 False。
     """
-    ensure_memstore_schema(conn)
+    if ensure:
+        ensure_memstore_schema(conn)
     if not conn.execute("SELECT 1 FROM units WHERE id=?", (unit_id,)).fetchone():
         raise KeyError(f"unit 不存在: {unit_id}")
     now = int(ts if ts is not None else time.time())
-    with conn:
+
+    def _apply() -> None:
         row = conn.execute(
             "SELECT value, r_human, priority FROM unit_values WHERE unit_id=?",
             (unit_id,)).fetchone()
@@ -170,7 +185,8 @@ def set_manual_value(
                                 (unit_id,)).fetchone()
             base = (BASE_VALUE_DISTILLED if role and role[0] == "distilled"
                     else BASE_VALUE_AGENT_WRITE)
-            base = value if value is not None else base
+            if value is not None:
+                base = min(max(float(value), 0.0), 1.0)   # 首次建值也要钳制
             conn.execute(
                 "INSERT INTO unit_values(unit_id, value, r_human, priority,"
                 " manual_value, updated_at) VALUES(?,?,NULL,?,?,?)",
@@ -184,6 +200,12 @@ def set_manual_value(
             conn.execute(
                 "UPDATE unit_values SET manual_value=?, priority=MAX(priority,?),"
                 " updated_at=? WHERE unit_id=?", (v, v, now, unit_id))
+
+    if commit:
+        with conn:
+            _apply()
+    else:
+        _apply()          # 调用方负责提交（它还有别的 UPDATE 要一起落）
     final = conn.execute(
         "SELECT COALESCE(manual_value, value) FROM unit_values WHERE unit_id=?",
         (unit_id,)).fetchone()[0]

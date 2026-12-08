@@ -393,6 +393,9 @@ def search(agent: str, query: str, *, k: int = SEARCH_MAX_HITS,
             # 命中的通道集合。字面通道（fts/ident/phrase）说明**查询词真的出现
             # 在文本里** —— 终审的"低分字面兜底席"靠它判定（见 safe_cutoff_hits）
             "signals": sorted(h.signals),
+            # 内部用：生命周期命中统计要按 unit 记账，而 DTO 只带 refId。
+            # 记录后立刻从响应里剔除（见下方）。
+            "_uid": h.unit_id,
         })
     if curate:
         # 相关度截断：阈值与席位都来自**召回档位**（rag.retrieval.recall_level）
@@ -404,19 +407,44 @@ def search(agent: str, query: str, *, k: int = SEARCH_MAX_HITS,
             floor_ratio=float(profile.get("curate_floor", 0.7)),
             page_max_keep=int(policy.get("max_in_results", 5)),
             literal_seats=int(profile.get("nonpage_literal_seats", 1)))
+    # 命中统计必须记**最终返回**的这批（2026-12-08 修）。
+    # 此前埋在 `hybrid_search` 出口，记的是**终审截断之前**的列表 —— 被
+    # `safe_cutoff_hits` 切掉的条目也 `hit_count+1`、`last_hit_at` 刷新，于是：
+    #   · 衰减续命锚点被"用户从没看见过的记忆"顶前；
+    #   · `never_hit` 分层失真 ⇒ 本该被清理的条目永远进不了生命周期候选；
+    #   · eval / bench 的查询也会计入（它们直接调 `hybrid_search`）。
+    try:
+        from agentmemhub.rag.recall_stats import record_hits
+        record_hits(st.index_db, [d["_uid"] for d in dto_hits if "_uid" in d])
+    except Exception as e:                       # 旁路：统计失败绝不影响检索
+        _log().warning("召回命中统计失败（不影响检索结果）: %s", e)
+    for d in dto_hits:
+        d.pop("_uid", None)
     ctx = "\n".join(f"- {d['snippet'][:160]}" for d in dto_hits[:3])
     return {"hits": dto_hits, "injectedContext": ctx,
             "tierLatencyMs": {"rag": round((time.perf_counter() - t0) * 1000)}}
 
 
 def traces_list(limit: int = 20, offset: int = 0) -> dict:
-    """GET /api/v1/traces?groupByTurn=1 的 rag 实现（时间倒序轮次视图）。"""
+    """GET /api/v1/traces?groupByTurn=1 的 rag 实现（时间倒序轮次视图）。
+
+    ⚠️ **offset 只能应用一次**（2026-12-08 修）：此前 SQL 用 `OFFSET offset*3`
+    跳 unit、再对 trace 列表切 `[offset:offset+limit]` —— 双重跳，`offset>0`
+    时返回的是"大约第 4×offset 条开始的窗口"，还可能凑不满 limit。
+    现在改成"取足够覆盖 offset+limit 条 trace 的 unit 窗口，只在 trace 层切一次"。
+
+    `total` 仍返回 **unit 总数**（不是 trace 数）—— 前端把它当"共有多少条记录"
+    展示，翻页按 `nextOffset` 走。要精确 trace 数需要按 `_group_key` 聚合，
+    成本与收益不成比例。
+    """
     conn = _conn()
     try:
         total = conn.execute("SELECT COUNT(*) FROM units").fetchone()[0]
+        # 每个 trace 平均约 1~3 个 unit；上界封顶避免深翻页退化成全表扫描
+        fetch_n = min((offset + limit) * 3, 6000)
         rows = conn.execute(
-            _SELECT_TRACE + " ORDER BY u.time DESC, u.id DESC LIMIT ? OFFSET ?",
-            (limit * 3, offset * 3)).fetchall()
+            _SELECT_TRACE + " ORDER BY u.time DESC, u.id DESC LIMIT ?",
+            (fetch_n,)).fetchall()
         traces = _rows_to_traces(rows)[offset:offset + limit]
         return {"traces": traces, "limit": limit, "offset": offset,
                 "total": total, "nextOffset": offset + limit}
@@ -457,6 +485,17 @@ def save_memory_trace(
         if tid and conn.execute("SELECT 1 FROM units WHERE legacy_id=?",
                                 (tid,)).fetchone():
             return {"imported": 0, "skipped": 1}
+        # 内容级兜底（2026-12-08）：历史 `_trace_id` 把毫秒时间戳拼进了哈希，
+        # 所以库里存在「同一内容多行」的存量（`src_id` 相同、`legacy_id` 不同）。
+        # 幂等键改成内容锚之后，新写法还要挡住这些存量 —— 否则每写一次就再加
+        # 一行，而归档按 `src_id` 只能锁到其中一行，另一行仍会被召回。
+        _anchor = content_anchor(text)
+        _dup = conn.execute(
+            "SELECT id FROM units WHERE source='memory' AND src_id=?"
+            " ORDER BY id LIMIT 1", (_anchor,)).fetchone()
+        if _dup is not None:
+            return {"imported": 0, "skipped": 1, "unit_id": int(_dup[0]),
+                    "reason": "duplicate_content"}
         emb = embedder or get_active_embedder(st)
         ensure_vec_table(conn, st.active_spec)
         multi: list[tuple] = []
@@ -479,7 +518,7 @@ def save_memory_trace(
                 " turn_key, src_id, time, title, text, chars, legacy_id,"
                 " tags, origin, updated_at)"
                 " VALUES('memory','mcp',?,'user','mcp',?,?,?,?,?,?,?,?,?)",
-                (seq, content_anchor(text), ts_s, "记忆", text, len(text),
+                (seq, _anchor, ts_s, "记忆", text, len(text),
                  tid or None, tags_json, _origin, int(time.time())))
             for s, vecs in multi:
                 conn.execute(
@@ -551,6 +590,13 @@ def rebuild_embeddings(mode: str = "repair", limit: int = 500,
     只会让那部分内容在另一模型下"隐形"。
     """
     st = settings()
+    if mode == "rebuild":
+        # 此前这里**什么都不做却返回 `done: True`**（面板/CLI 显示"任务成功"）。
+        # 全量重嵌是 `agentmemhub reembed --model <id>` 的职责（按模型遍历全部
+        # units，耗时长且可能花大钱），不该藏在一个"补缺失"的接口里。
+        raise ValueError(
+            "rebuild 模式已停用：全量重嵌请用 `agentmemhub reembed --model <id>`；"
+            "本接口只做 repair（补缺失向量）")
     conn = _conn()
     try:
         specs = write_models(st)

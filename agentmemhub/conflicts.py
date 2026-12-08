@@ -485,6 +485,11 @@ def scan(conn: sqlite3.Connection, *, vec_table: str, k: int = 10,
                 progress(i, total)
             except Exception:
                 pass
+        # 分批提交（2026-12-08）：整趟只 commit 一次会**分钟级持有 SQLite 写锁**，
+        # 期间其他进程（MCP memory_save、面板长任务）在 busy_timeout(15s) 后
+        # 直接写失败 —— 用户看到的是"记忆写入失败"，与扫描毫无可见关联。
+        if i % 200 == 0:
+            conn.commit()
     conn.commit()
     return stats
 
@@ -553,20 +558,37 @@ def archive_unit(conn: sqlite3.Connection, unit_id: int, *, ts: int) -> dict:
     head, _, h = src.partition("_")
     targets = [unit_id]
     if head in ("dst", "mcp") and h:
-        # 双投影：另一侧那一行也必须一起退场，否则等于没归档
+        # 双投影：另一侧那一行也必须一起退场，否则等于没归档。
+        # **用 fetchall 而不是 fetchone**（2026-12-08 修）：`src_id` 上只有普通
+        # 索引、没有唯一约束，历史上 `memory_save` 幂等键含时间戳时同一内容会
+        # 落多行；`fetchone()` 只锁到其中一行，其余照样被召回。
         for prefix in ("dst", "mcp"):
-            r = conn.execute("SELECT id FROM units WHERE src_id=?",
-                             (f"{prefix}_{h}",)).fetchone()
-            if r and r[0] not in targets:
-                targets.append(r[0])
+            for r in conn.execute("SELECT id FROM units WHERE src_id=?",
+                                  (f"{prefix}_{h}",)).fetchall():
+                if r[0] not in targets:
+                    targets.append(r[0])
     for uid in targets:
-        set_manual_value(conn, uid, 0.0)
+        # `commit=False`：召回层这一半**先不提交**，由调用方与 wiki 层一起提交。
+        # 否则中途失败会留下"召回已退、wiki 没退"的半状态（§11.5 那个坑）。
+        # `ensure=False`：调用方已迁移过 schema；这里的 DDL 会隐式提交、
+        # 冲掉调用方的 SAVEPOINT。
+        set_manual_value(conn, uid, 0.0, commit=False, ensure=False)
 
     tagged = False
     if head in ("dst", "mcp") and h:
-        cols = {r[1] for r in conn.execute(
-            "PRAGMA table_info(distilled_memories)")}
-        if "wiki_ignore_at" in cols:
+        # **表不存在**是合法的最小库（比如只有 units 的测试库/空库）——
+        # 没有蒸馏行可退，跳过即可；但**表在、列缺**是配置/迁移没跑完，
+        # 必须报错：那样归档只会退一半（召回退了、wiki 没退）。
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table'"
+            " AND name='distilled_memories'").fetchone()
+        if has_tbl:
+            cols = {r[1] for r in conn.execute(
+                "PRAGMA table_info(distilled_memories)")}
+            if "wiki_ignore_at" not in cols:
+                raise RuntimeError(
+                    "distilled_memories 缺 wiki_ignore_at 列，无法完成双层归档；"
+                    "先跑一次 distill（ensure_distill_schema 会补列）再归档")
             cur = conn.execute(
                 "UPDATE distilled_memories SET wiki_ignore_at=?"
                 " WHERE content_hash=? AND wiki_ignore_at IS NULL", (ts, h))

@@ -933,13 +933,12 @@ def hybrid_search(
             hits = judge.filter(query, hits)
             log.info("judge applied in=%d out=%d", before, len(hits))
 
-        # 旁路：记录最终命中（生命周期报表的数据源）。独立命中库 + 契约上
-        # "绝不抛错"，失败最多丢一次统计，检索结果不受影响。
-        try:
-            from agentmemhub.rag.recall_stats import record_hits
-            record_hits(settings.index_db, [h.unit_id for h in hits])
-        except Exception as e:                 # noqa: BLE001 —— 防御性兜底
-            log.warning("召回命中统计失败（不影响检索结果）: %s", e)
+        # 注意：**命中统计不在这里做**（2026-12-08 移出）。
+        # 本函数返回的 `hits` 只是**终审之前**的中间结果：上层还会做双投影
+        # 去重与 `safe_cutoff_hits` 截断。在这里记账会让"被截掉、用户从没看到"
+        # 的条目也 hit_count+1、last_hit_at 刷新，从而污染生命周期判定
+        # （`never_hit` 分层与衰减续命锚点）。真正的埋点在 `rag_bridge.search`
+        # 的 curate 之后；`eval` / `bench` 直接调本函数时也**不该**计入。
 
         log.info(
             "search q=%r mode=%s k=%d idents=%s phrases=%s vec_n=%d fts_n=%d"

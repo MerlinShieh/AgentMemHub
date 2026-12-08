@@ -179,22 +179,37 @@ def archive_units(index_db: Path | str, unit_ids: Iterable[Any], *,
     skipped: list[dict] = []
     errors: list[dict] = []
     try:
+        # 先把 schema 迁移做掉：`set_manual_value` 内部会调 `ensure_memstore_schema`，
+        # 其中可能有 `ALTER TABLE` —— **DDL 会隐式提交**，把下面的 SAVEPOINT
+        # 冲掉（实测 "no such savepoint: lifecycle_one"）。迁移幂等，提前跑一次。
+        from agentmemhub.rag.memstore import ensure_memstore_schema
+        ensure_memstore_schema(conn)
         now = int(time.time())
         for uid in ids:
+            # 每条一个 SAVEPOINT：归档是「召回层 + wiki 层」两条 UPDATE，
+            # 任一条失败必须把**这条**整体回滚（含已经执行的召回层 UPDATE）。
+            # 只靠外层 `conn.commit()` 会把失败那条的半截写进去 —— 正是
+            # `memory-lifecycle.md` §11.5 的"归档了但 wiki 还在教旧结论"。
+            conn.execute("SAVEPOINT lifecycle_one")
             try:
                 if conn.execute("SELECT 1 FROM units WHERE id=?",
                                 (uid,)).fetchone() is None:
+                    conn.execute("RELEASE lifecycle_one")
                     skipped.append({"id": uid, "why": "不存在"})
                     continue
                 mv = conn.execute(
                     "SELECT manual_value FROM unit_values WHERE unit_id=?",
                     (uid,)).fetchone()
                 if mv is not None and mv[0] == 0:
+                    conn.execute("RELEASE lifecycle_one")
                     skipped.append({"id": uid, "why": "已归档"})
                     continue
                 arch = conflicts.archive_unit(conn, uid, ts=now)
+                conn.execute("RELEASE lifecycle_one")
                 changed.append({"id": uid, **arch})
             except Exception as e:                       # noqa: BLE001
+                conn.execute("ROLLBACK TO lifecycle_one")
+                conn.execute("RELEASE lifecycle_one")
                 errors.append({"id": uid, "error": f"{type(e).__name__}: {e}"})
         conn.commit()
     finally:
@@ -217,32 +232,41 @@ def restore_units(index_db: Path | str, unit_ids: Iterable[Any], *,
     if not ids:
         return {"changed": [], "skipped": [], "errors": []}
 
-    from agentmemhub.rag.memstore import set_manual_value
+    from agentmemhub.rag.memstore import ensure_memstore_schema, set_manual_value
 
     conn = _connect(index_db)
     changed: list[dict] = []
     skipped: list[dict] = []
     errors: list[dict] = []
     try:
+        # 同 archive_units：先做 schema 迁移，避免 `set_manual_value` 里的
+        # ALTER TABLE（DDL 隐式提交）冲掉 SAVEPOINT。
+        ensure_memstore_schema(conn)
         for uid in ids:
+            conn.execute("SAVEPOINT lifecycle_one")      # 与归档对称：整条回滚
             try:
                 row = conn.execute("SELECT src_id FROM units WHERE id=?",
                                    (uid,)).fetchone()
                 if row is None:
+                    conn.execute("RELEASE lifecycle_one")
                     skipped.append({"id": uid, "why": "不存在"})
                     continue
                 targets = [uid]
                 head, _, h = (row[0] or "").partition("_")
                 if head in ("dst", "mcp") and h:
-                    # 双投影：两侧都要恢复，否则另一行仍被锁着（与归档对称）
+                    # 双投影：两侧都要恢复，否则另一行仍被锁着（与归档对称）。
+                    # 用 fetchall：同内容可能有多行（历史幂等键含时间戳的存量）。
                     for prefix in ("dst", "mcp"):
-                        r = conn.execute(
-                            "SELECT id FROM units WHERE src_id=?",
-                            (f"{prefix}_{h}",)).fetchone()
-                        if r is not None and r[0] not in targets:
-                            targets.append(int(r[0]))
+                        for r in conn.execute(
+                                "SELECT id FROM units WHERE src_id=?",
+                                (f"{prefix}_{h}",)).fetchall():
+                            if r[0] not in targets:
+                                targets.append(int(r[0]))
                 for t in targets:
-                    set_manual_value(conn, t, None)
+                    # 与归档对称：`commit=False`，两层（召回 + wiki）由本次
+                    # `conn.commit()` 一起落盘，避免恢复一半；`ensure=False`
+                    # 是因为 schema 已提前迁移（DDL 会冲掉 SAVEPOINT）。
+                    set_manual_value(conn, t, None, commit=False, ensure=False)
                 if head in ("dst", "mcp") and h:
                     cols = {r[1] for r in conn.execute(
                         "PRAGMA table_info(distilled_memories)")}
@@ -250,8 +274,11 @@ def restore_units(index_db: Path | str, unit_ids: Iterable[Any], *,
                         conn.execute(
                             "UPDATE distilled_memories SET wiki_ignore_at=NULL"
                             " WHERE content_hash=?", (h,))
+                conn.execute("RELEASE lifecycle_one")
                 changed.append({"id": uid, "restored_units": targets})
             except Exception as e:                       # noqa: BLE001
+                conn.execute("ROLLBACK TO lifecycle_one")
+                conn.execute("RELEASE lifecycle_one")
                 errors.append({"id": uid, "error": f"{type(e).__name__}: {e}"})
         conn.commit()
     finally:
@@ -283,14 +310,20 @@ def resolve_conflict(index_db: Path | str, conflict_id: int, action: str, *,
 
 def scan_conflicts(index_db: Path | str, *, k: int = 10,
                    min_similarity: float = 0.90, limit: int = 0) -> dict:
-    """存量扫描（纯 SQL KNN，不加载模型，2 万条约分钟级）。"""
+    """存量扫描（纯 SQL KNN，不加载模型，2 万条约分钟级）。
+
+    ⚠️ **必须用传入的 `index_db`**（2026-12-08 修）：本函数此前改用
+    `load_settings().index_db`，于是传沙箱/快照库时会把冲突记录**写进生产库**，
+    而同一文件里其余 7 个函数都老老实实用入参。
+    `load_settings()` 只用来取 `vec_table`（向量表由模型决定，与库路径无关）。
+    """
     from agentmemhub.rag.config import load_settings
     from agentmemhub.rag.ingest import open_index
 
-    settings = load_settings()
-    conn = open_index(settings.index_db)
+    st = load_settings()
+    conn = open_index(Path(index_db))
     try:
-        return conflicts.scan(conn, vec_table=settings.active_spec.vec_table,
+        return conflicts.scan(conn, vec_table=st.active_spec.vec_table,
                               k=k, min_similarity=min_similarity, limit=limit)
     finally:
         conn.close()

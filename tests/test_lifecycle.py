@@ -276,6 +276,76 @@ def test_已归档列表可恢复且双投影去重(tmp_path):
     assert rows[0]["src_id"].startswith("dst_")
 
 
+def test_归档失败时召回层也回滚(tmp_path, monkeypatch):
+    """归档是「召回层 + wiki 层」两条 UPDATE，wiki 层失败必须整条回滚。
+
+    此前 `set_manual_value` 自带 `with conn:` 会立即提交，于是失败那条留下
+    "召回已退、wiki 没退"的半状态（看得到 false 但查不出原因）。
+    """
+    db, conn = _mk_db(tmp_path)
+    try:
+        ids = _dual(conn)
+    finally:
+        conn.close()
+
+    def _boom(*a, **k):
+        raise RuntimeError("模拟 wiki 层写失败")
+
+    monkeypatch.setattr("agentmemhub.conflicts.archive_unit", _boom)
+    r = lifecycle.archive_units(db, [ids["dst"]], by="test")
+    assert not r["changed"], "失败的那条不能算 changed"
+    assert r["errors"] and "模拟" in r["errors"][0]["error"]
+
+    conn = sqlite3.connect(db)
+    try:
+        mv = conn.execute("SELECT manual_value FROM unit_values WHERE unit_id=?",
+                          (ids["dst"],)).fetchone()
+        assert mv is None or mv[0] is None, "召回层必须一起回滚（不能留下锁 0）"
+    finally:
+        conn.close()
+
+
+def test_归档锁住全部同src_id行(tmp_path):
+    """同一内容可能有多行（历史幂等键含时间戳的存量），归档必须全锁。
+
+    `src_id` 上只有普通索引、没有唯一约束；`fetchone()` 只锁其中一行时，
+    其余照样被召回 —— 表现为"归档了还能搜到"。
+    """
+    db, conn = _mk_db(tmp_path)
+    ts = int(time.time()) - 120 * DAY
+    try:
+        first = conn.execute(
+            "INSERT INTO units(source, conversation_id, seq, role, turn_key,"
+            " src_id, time, title, text, chars) VALUES('zcode','conv',1,"
+            " 'distilled','tk','dst_dup0001',?,'标题','同一内容',4)", (ts,)
+        ).lastrowid
+        second = conn.execute(
+            "INSERT INTO units(source, conversation_id, seq, role, turn_key,"
+            " src_id, time, title, text, chars) VALUES('zcode','conv',2,"
+            " 'distilled','tk','dst_dup0001',?,'标题','同一内容',4)", (ts,)
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO distilled_memories(source, conversation_id, type,"
+            " content, confidence, status, content_hash, prompt_ver, created_at)"
+            " VALUES('zcode','conv','fact','同一内容','high','new','dup0001',"
+            "'v1',?)", (ts,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = lifecycle.archive_units(db, [first])
+    assert len(r["changed"]) == 1
+    assert set(r["changed"][0]["archived_units"]) == {first, second}, \
+        "两行同 src_id 必须一起锁"
+
+    conn = sqlite3.connect(db)
+    try:
+        mv = dict(conn.execute("SELECT unit_id, manual_value FROM unit_values"))
+        assert mv[first] == 0 and mv[second] == 0
+    finally:
+        conn.close()
+
+
 # ── 概览 ────────────────────────────────────────────────────────────────
 
 def test_概览数字(tmp_path):

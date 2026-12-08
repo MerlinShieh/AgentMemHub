@@ -654,3 +654,14 @@ def test_source_project_empty_falls_back_to_daily():
     kwargs = _save_with({"content": "项目无从判断的结论"})
     assert kwargs["source_project"] == ""
     assert kwargs["audit_extra"]["source_project_origin"] == "none"
+def test_trace_id_只由内容决定():
+    """幂等键不能含时间戳。
+
+    2026-12-08 审计：`_trace_id` 曾拼进毫秒时间戳，于是每次调用都是新 id，
+    `save_memory_trace` 按 `legacy_id` 的去重永远不命中 —— 同一内容写两次会在
+    units 里插两行（`src_id` 相同、`legacy_id` 不同），而归档按 `src_id`
+    只能锁到其中一行，另一行仍被召回。
+    """
+    from agentmemhub.mcp_server import _trace_id
+    assert _trace_id("内容") == _trace_id("内容")
+    assert _trace_id("内容") != _trace_id("内容乙")

@@ -172,8 +172,18 @@ def test_search_anchor_revives_hit_memory(project_settings, embedder, tmp_path):
     assert _decay_anchor(OLD, anchors.get(uid)) == NOW - 60
 
 
-def test_search_records_hits(project_settings, embedder, tmp_path):
-    """埋点：hybrid_search 的最终命中自动落进独立命中库；检索不受统计影响。"""
+def test_search_不再自动记录命中(project_settings, embedder, tmp_path):
+    """埋点**不在** `hybrid_search` 层（2026-12-08 移走）。
+
+    本函数返回的是**终审之前**的中间结果：上层还要做双投影去重与
+    `safe_cutoff_hits` 截断。在这里记账会让"被切掉、用户从没看到"的条目
+    也 hit_count+1、last_hit_at 刷新 —— 进而污染 `never_hit` 分层与衰减
+    续命锚点；`eval` / `bench` 直接调本函数时也会被计入。
+
+    真正的埋点在 `rag_bridge.search` 的 curate 之后（见
+    `tests/test_rag_bridge.py::test_检索记录的是终审之后的命中`）。
+    这条测试守的是"别再把埋点加回引擎层"。
+    """
     import dataclasses
 
     from agentmemhub.rag.search import hybrid_search
@@ -203,13 +213,14 @@ def test_search_records_hits(project_settings, embedder, tmp_path):
     hits = hybrid_search(st, "命中统计探针", mode="vector", k=3,
                          embedder=embedder)
     assert any(h.unit_id == uid for h in hits)
-    db = sqlite3.connect(hits_db_path(st.index_db))
-    try:
-        row = db.execute(
-            "SELECT hit_count FROM unit_recall_stats WHERE unit_id=?",
-            (uid,)).fetchone()
-    finally:
-        db.close()
-    assert row and row[0] == 1, "检索一次 → 命中库记一次"
-    # 该 unit 已被命中 → 不再出现在零命中报表里
-    assert all(r["id"] != uid for r in stale_memories(st.index_db))
+    # 引擎层不该自己记账：命中库要么不存在，要么没有这条记录
+    hp = hits_db_path(st.index_db)
+    if hp.exists():
+        db = sqlite3.connect(hp)
+        try:
+            row = db.execute(
+                "SELECT hit_count FROM unit_recall_stats WHERE unit_id=?",
+                (uid,)).fetchone()
+        finally:
+            db.close()
+        assert not row, "hybrid_search 不该写命中库（埋点已上移到 rag_bridge）"
