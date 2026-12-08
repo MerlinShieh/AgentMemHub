@@ -681,6 +681,22 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     a = wiki.align(l1, "l1", db)
     s = a.get("stages", {}).get("l1", {})
     dirty = (s.get("added_total") or 0) + (s.get("changed_total") or 0)
+    has_dirty = bool(a.get("needs_recompile"))
+    # ⚠️ **L2 落后也要算"有脏"**（2026-12-08 修）：`wiki.update()` 里有一段专门
+    # 处理「L1 已同步、只有 L2 落后」（`_resolve_dirty` 的 `l2_stale_touched`），
+    # 但触发判定只看 L1 diff ⇒ L2 因覆盖率闸中止 / 域被跳过而落后时，自动路径
+    # **永远走不到那段**（在调用之前就以"库未变化"退出），只剩人工
+    # `--action update` / `full-run`。这里补一次**只读**的 L2 align，毫秒级。
+    if not has_dirty:
+        try:
+            a2 = wiki.align(l2, "l2", db)
+            if a2.get("needs_recompile"):
+                has_dirty = True
+                s2 = a2.get("stages", {}).get("l2", {})
+                dirty = max(dirty, (s2.get("added_total") or 0)
+                            + (s2.get("changed_total") or 0))
+        except Exception:                   # noqa: BLE001 —— 旁路：读不到不拖垮判定
+            pass
     state = _load_state()
     now = datetime.now()
 
@@ -691,7 +707,7 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     if bool(bcfg.get("enabled", False)):
         bverdict = ({"should_run": True, "reasons": ["手动强制"], "due_slots": []}
                     if force else
-                    evaluate(now=now, dirty=dirty, has_dirty=a["needs_recompile"],
+                    evaluate(now=now, dirty=dirty, has_dirty=has_dirty,
                              hook=hook, cfg=bcfg, state=state))
         if bverdict["should_run"]:
             res = _submit_offline(hook=hook, dirty=dirty, now=now, state=state,
@@ -705,7 +721,7 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     # ② 实时：离线没开 / 没命中 / 不可用时的路径（原行为，一字未改）
     verdict = ({"should_run": True, "reasons": ["手动强制"],
                 "due_slots": []} if force else
-               evaluate(now=now, dirty=dirty, has_dirty=a["needs_recompile"],
+               evaluate(now=now, dirty=dirty, has_dirty=has_dirty,
                         hook=hook, cfg=cfg, state=state))
     out: dict[str, Any] = {
         "checked": True, "hook": hook, "should_run": verdict["should_run"],

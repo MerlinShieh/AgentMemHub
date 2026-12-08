@@ -402,8 +402,11 @@ def search(agent: str, query: str, *, k: int = SEARCH_MAX_HITS,
         # ——档位越高越宽松（详见 rag/config.py 的 RECALL_LEVELS）
         policy = st.page_policy
         profile = st.recall_profile
+        # `search_max_hits` 此前是模块常量硬编码（20），MCP 声明的 topK 上限是 30
+        # ⇒ 传 21~30 只会拿到 20 条且无提示。改由 profile 给（可被 yaml 覆盖）。
+        max_keep = int(profile.get("search_max_hits") or SEARCH_MAX_HITS)
         dto_hits = safe_cutoff_hits(
-            dto_hits, max_keep=SEARCH_MAX_HITS,
+            dto_hits, max_keep=max_keep,
             floor_ratio=float(profile.get("curate_floor", 0.7)),
             page_max_keep=int(policy.get("max_in_results", 5)),
             literal_seats=int(profile.get("nonpage_literal_seats", 1)))

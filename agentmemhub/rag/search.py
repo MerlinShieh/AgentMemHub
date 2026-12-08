@@ -719,7 +719,7 @@ def hybrid_search(
     expand_turns: bool = True,
     mode: str = "hybrid",            # hybrid | vector | fts
     diversity: bool = True,
-    max_per_conversation: int = 2,
+    max_per_conversation: int | None = None,   # None = 用档位 / yaml
     exclude_session: tuple[str, str] | None = None,   # P1-3 (source, conv_id)
     value_provider: "ValueProvider | None" = None,    # P2-2 读侧价值 join
     no_decay_ids: "Callable[[Sequence[int]], set[int]] | None" = None,
@@ -742,6 +742,12 @@ def hybrid_search(
     if threshold_floor is None:
         threshold_floor = float(profile.get("threshold_floor",
                                             THRESHOLD_FLOOR))
+    # 这两项此前是硬编码默认值（`max_per_conversation=2` / `RRF_K=60`），
+    # yaml 里配了也不生效（2026-12-08 审计发现）。改由 `recall_profile`
+    # 统一给（三层机制：内置默认 < 档位 < yaml 显式）。
+    if max_per_conversation is None:
+        max_per_conversation = int(profile.get("max_per_conversation", 2))
+    rrf_k = int(profile.get("rrf_k", RRF_K))
     conn = open_index(settings.index_db)
     conn.row_factory = sqlite3.Row
     embedder = embedder or get_embedder(spec, settings=settings)
@@ -816,7 +822,7 @@ def hybrid_search(
                     pass
 
         cand = fuse_channels(channels)
-        rel = {uid: relevance_of(e) for uid, e in cand.items()}
+        rel = {uid: relevance_of(e, rrf_k=rrf_k) for uid, e in cand.items()}
 
         # 来源过滤（可选）：只保留指定来源的候选——自有记忆沉淀 vs 外部投喂
         # 是两类可信度语境不同的数据，调用方可按需只看一类。

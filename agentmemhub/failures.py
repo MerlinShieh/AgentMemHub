@@ -96,12 +96,26 @@ class FailureLog:
                     continue
         except Exception:
             return
-        resolved = {(e.get("stage"), e.get("target")) for e in raw
-                    if e.get("kind") == "resolved" or e.get("resolved") is True}
+        # 按**文件顺序**回放（2026-12-08 修）：此前用 `(stage, target)` 集合判断
+        # 是否已解决，于是**一次历史 resolved 会把之后发生的同名失败也标成已解决** ——
+        # 新失败在 `targets()` 里直接消失，面板/CLI 的补跑永远够不到它（清单是唯一
+        # 的重试线索）。改成「tombstone 只影响它**之前**的条目」：记下每个 target
+        # 最近一次 resolved 的时刻，只有 `ts <= 该时刻` 的失败才算已解决。
+        last_resolved: dict[tuple, float] = {}
+        pending: list[dict] = []
         for e in raw:
-            if e.get("kind") == "resolved":
+            key = (e.get("stage"), e.get("target"))
+            if e.get("kind") == "resolved" or e.get("resolved") is True:
+                last_resolved[key] = max(last_resolved.get(key, 0.0),
+                                         float(e.get("ts") or 0))
                 continue                      # tombstone 本身不是失败记录
-            if (e.get("stage"), e.get("target")) in resolved:
+            pending.append(e)
+
+        self._entries = []
+        for e in pending:
+            key = (e.get("stage"), e.get("target"))
+            rts = last_resolved.get(key)
+            if rts is not None and float(e.get("ts") or 0) <= rts:
                 e = dict(e, resolved=True)
             self._entries.append(e)
 

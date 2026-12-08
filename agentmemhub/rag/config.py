@@ -318,7 +318,16 @@ class Settings:
 
     @property
     def recall_profile(self) -> dict:
-        """当前调用方档位展开后的召回参数（带 level / name，便于日志与界面）。"""
+        """当前调用方档位展开后的召回参数（带 level / name，便于日志与界面）。
+
+        ⚠️ **这五项由档位统一控制，不能单独在 yaml 里配**：
+        `candidate_k` / `threshold_floor` / `max_per_conversation` /
+        `search_max_hits` / `rrf_k`。`DEFAULT_RETRIEVAL` 里保留它们只是为了给
+        `RECALL_LEVELS` 兜底与给代码一个具名默认值 —— **改动它们请改档位**。
+        2026-12-08 审计：此前它们在 yaml 里配了也不生效，因为
+        `Settings.retrieval` 是"默认值浅合并"，无法区分"用户显式配的"与
+        "默认值合进来的"，所以这里不能做覆盖。
+        """
         lv = self.recall_level
         return {"level": lv, **RECALL_LEVELS[lv]}
 
