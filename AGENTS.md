@@ -149,7 +149,7 @@
   时**不给回跳会话的按钮**（采集库已无该会话，给了就是死链）。
   会话与记忆通过 `session_uid`（全局递增）双向绑定跳转。
 - **测试纪律**：每次改动带测试；bug 修复先写复现测试（红→绿）；
-  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1381 passed / 1 skipped）。
+  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1686 passed / 1 skipped）。
   ⚠️ **别并发跑两个 `uv run`**（例如后台跑全量测试、前台又跑脚本）—— uv 会争用环境锁，
   实测导致 10 个毫不相干的测试假失败（snapshot / wiki_triggers），干净重跑即全绿。
   ⚠️ **`monkeypatch` 挡不住「活过测试的线程/子进程」**：MCP 的写入钩子会起 daemon
@@ -242,7 +242,7 @@
   看 `docs/modules/batch-offline.md`；要**为什么这么设计**看 `batch-offline-plan.md`
 - `docs/batch-offline-plan.md` — 离线批处理接入计划（A2 · MiMo Batch API）：
   决策记录 D1–D6、三段式流水线状态机、里程碑 M0–M6 追踪表与风险清单
-  （**动工前先读它**；M0–M3 已落地，M4/M5 的核心也已做，剩 M6 收尾）
+  （**动工前先读它**；M0–M6 **全部完成**，2026-10-04 收尾，见该文 §17.5）
 - `docs/modules/*.md` — **按职责域的模块文档**（改代码前先读对应那份）：
   `wiki.md`（两级编译/触发器/链接验收）、`config.md`（配置继承与僵尸键）、
   `notify.md`（通知：落库 / 推送策略 / **怎么加一个新推送渠道**）、

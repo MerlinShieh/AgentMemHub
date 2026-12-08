@@ -211,7 +211,7 @@ CLI 与 HTTP **共用同一份 service 函数**（`agentmemhub/lifecycle.py`）�
 2. 归档后 `manual_value=0` **且** `wiki_ignore_at` 非空 **且** 双投影两行都被锁（测试断言三件事）
 3. `agentmemhub stale` 的 `tier` 与面板一致（同一 `lifecycle.stale_candidates()`）
 4. `scripts/audit_frontend_api.py` 无未接入的新路由
-5. 全量测试绿（当前 1642 passed / 1 skipped）
+5. 全量测试绿（当前 1686 passed / 1 skipped）
 
 ---
 

@@ -14,7 +14,7 @@
 | 门 | 给谁 | 特征 |
 |---|---|---|
 | **CLI**（`python -m agentmemhub <cmd>`） | 运维脚本、CI、我自己 | 19 个子命令，参数全，可组合 |
-| **控制台**（`python -m agentmemhub.console`） | 人 | 菜单驱动，只做高频动作 |
+| **控制台**（`python -m agentmemhub` 无参数，或 `start.bat`） | 人 | 菜单驱动，只做高频动作。⚠️ `python -m agentmemhub.console` **不是**入口（该模块没有 `__main__`，执行它什么都不发生） |
 | **MCP**（`python -m agentmemhub mcp`） | 别的 Agent（Claude Code / Codex / DSH…） | 8 个工具，长驻，无人工确认 |
 | **HTTP** | 本项目的 Web 页面 | 见 panel.md，不在本文档 |
 
@@ -129,7 +129,7 @@ L1 重编就是整会话重做（详见 [distill-llm.md](distill-llm.md) §5）�
 | `memory_stats` 报离线 | 引擎内置、进程内直调，**没有"启动引擎"这个动作**；报离线通常是索引库不可写或依赖缺失 → 看错误原文 |
 | `feed_add` 报格式不支持 | 返回里带当前白名单；面板设置页可改白名单（热生效） |
 | CLI 与面板结果不一致 | 两者共用同一函数与同一库，不一致通常是一边在跑长任务、读到了中间态（面板有"更新前快照"提示） |
-| `sync` 跑完会话数没变 | `sync` 是增量；要全量用 `ingest --source X` 或 `--only`，并注意 `list_sessions` 给的 `updated_at` |
+| `sync` 跑完会话数没变 | `sync` 是增量；要全量用 `ingest --source X --full`（不是 `--only`，那是 `distill` 的参数），并注意 `list_sessions` 给的 `updated_at` |
 
 ## 6. 测试在哪
 

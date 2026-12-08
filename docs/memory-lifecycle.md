@@ -241,7 +241,7 @@ Tier 3（硬删）对"已进 wiki"的记忆**必须走那份设计的墓碑 + �
 | 入口 | 形态 | 状态（2026-11-19） |
 |---|---|---|
 | **CLI** | `stale` 扩展 `--suggest-action`：按 §5.2 标注建议层级；`conflicts [--scan] [--status open] [--resolve]`：扫描 / 列表 / 处置 | `stale`、`conflicts`（含 `--scan` / `--list` / `--resolve` / `--from-wiki`）**已上线**；`stale --suggest` **待做**（M3.4）|
-| **HTTP** | `GET /api/lifecycle/stale`（报表数据源）、`GET/POST /api/lifecycle/conflicts`（列表与处置）。归档/恢复**不复用** `/api/engine/weight`（它只退召回层、退不掉 wiki 层，见 §11.5） | ✅ **已落地**（M3.2，6 个路由，见 [`API.md`](API.md) §3.9）|
+| **HTTP** | `GET /api/lifecycle/stale`（报表数据源）、`GET/POST /api/lifecycle/conflicts`（列表与处置）。归档/恢复**不复用** `/api/engine/weight`（它只退召回层、退不掉 wiki 层，见 §11.5） | ✅ **已落地**（M3.2，7 个路由，见 [`API.md`](API.md) §3.9）|
 | **面板** | 记忆报表页新增「生命周期」视图：stale 清单（按建议层级分组）+ 冲突队列（证据链展示 + 二选一按钮）。**所有处置动作二次确认**（面板既有纪律）| ✅ **已落地**（M3.3）：概览 chips + 候选（tier 徽章 / 单条与批量归档）+ 冲突队列 + 已归档抽屉（恢复）|
 | **日志** | 新事件登记 `docs/logging.md`：`conflict_detected`、`lifecycle_archive`、`lifecycle_restore`、`lifecycle_conflict_resolve` | ✅ **已落地**（M3.1）|
 | **service 层** | `agentmemhub/lifecycle.py`：CLI 与 HTTP 共用一份实现（避免两处口径漂移）| ✅ **已落地**（M3.1）|

@@ -354,4 +354,6 @@ uv run python scripts/check_config_keys.py     # llm_batch.* 六个键都要有�
     （当前坏 JSON 会退化成 fail-open 拼接 —— 不丢内容但质量差；`load_batch_results`
     已保留 `content` 原文备用）
 - **M3**：CLI `batch-status` / `batch-submit` / `batch-import` / `batch-cancel`
-- **M6**：回读冒烟任务 `batch_04cc53ea36324c8598abbffa`，验证真实执行与结果形状
+- **M6**：✅ **已完成（2026-10-04）** —— 真凭据四轮实测、假 uploader e2e 固化
+  （`tests/test_offline_e2e.py`）、`repair_model` 兜底接线；详见
+  [`batch-offline-plan.md`](../batch-offline-plan.md) §17.5

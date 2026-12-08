@@ -1,7 +1,7 @@
 # AgentMemHub 接口文档
 
 > 适用版本：**v2.1**（2026-09-18）
-> 交互式文档：服务运行时访问 **`/api/docs`**（Swagger UI）与 **`/openapi.json`**（OpenAPI 3 schema）。
+> 交互式文档：服务运行时访问 **`/api/docs`**（Swagger UI）与 **`/api/openapi.json`**（OpenAPI 3 schema）。
 > 本文是**人工契约文档** —— 补充 Swagger 里看不到的：分组语义、长任务约定、错误语义、
 > 以及"哪些字段是 Skill / 面板强依赖的"。
 
@@ -404,7 +404,7 @@ python -m agentmemhub conflicts --resolve 12 --action superseded [--reason 说�
 
 ## 六、接口使用现状（面板未调用的接口）
 
-**2026-10-27 实测**：后端 **66 个 HTTP 路由**，面板前端调用了 **55 个**，
+**2026-12-08 实测**：后端 **73 个 HTTP 路由**，面板前端调用了 **62 个**，
 **11 个未接**；其中 **44 个能核对到 HTTP 方法一致**（脚本会抓路径附近的
 `method: 'X'`，抓不到就标「方法未核」而不是算作已验证）。复跑一条命令即可对账：
 
@@ -641,6 +641,7 @@ yaml 是手写维护的；整篇覆盖会连注释一起丢，逐段手工对照
 | `GET` | `/api/lifecycle/stale?days=90&limit=200` | 候选清单（**已排除归档与锁定**，每条带 `tier`）|
 | `POST` | `/api/lifecycle/archive` | body `{"ids":[...], "reason":""}` → 归档，**双层退场 + 双投影** |
 | `POST` | `/api/lifecycle/restore` | body `{"ids":[...]}` → 恢复（清 `manual_value` 与 `wiki_ignore_at`）|
+| `GET` | `/api/lifecycle/archived?limit=200` | 已归档条目（面板「恢复」抽屉的数据源；双投影已去重）|
 | `GET` | `/api/lifecycle/conflicts?status=open&limit=50` | 冲突队列（带两侧正文摘要与规则证据）|
 | `POST` | `/api/lifecycle/conflicts/{id}/resolve` | body `{"action":"superseded\|kept_both\|dismissed","reason":""}` |
 

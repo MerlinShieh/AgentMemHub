@@ -154,7 +154,7 @@
 
 | 键 | 作用 | 示例 |
 |---|---|---|
-| `wiki.enabled` | 总开关。**当前唯一消费点是 `wiki_triggers._configured()`**（被 `status()` 调用）→ false 时状态报告"目标未就绪"。自动触发链（蒸馏钩子 `on_memories_written()`、MCP 的 `_wiki_trigger_probe()`）与 `run_manual(force=True)` **都不经过 `_configured()`**：它们走 `_targets()`（要求 `out_l1` / `out_l2` 都配）+ `evaluate()`（读的是 `wiki.update.enabled`）。故按当前代码，置 false **不会**拦住自动触发器，与 `agentmemhub.yaml.example` 的说明不一致——见 §5.3 | `enabled: true` |
+| `wiki.enabled` | 总开关。**已是真闸**（2026-10-07 修复）：`wiki_triggers._run_locked()` 在开头读它，false 时直接返回 skipped、不跑更新（`--force` 可绕过）。此前它只被 `_configured()`（`status()` 用）读，自动触发链确实拦不住 —— 那段结论已过期 | `enabled: true` |
 | `wiki.out_l1` / `out_l2` | 两级产物目录的正式配置位（触发器 / 对齐审计 / 增量更新 / Obsidian vault 名的默认来源）；不配则这些功能需显式传目录 | `out_l1: exports/wiki_work/out_l1_mimo` |
 | `wiki.llm` | 第一级 LLM 就地覆盖（留空字段继承顶层 `llm`） | `{timeout: 900}` |
 | `wiki.single_shot_max` | 记忆数 ≤ 此值时单次编译（省一次分组调用） | `12` |
@@ -237,7 +237,7 @@
 | `wiki.single_shot_max` | 配了不生效 | `scripts/wiki_compile.py` 用硬编码常量，且值恰好等于配置值 | 2026-09-21 收口到 `_limits()` |
 | `wiki.workers` | 配了不生效 | `compile_all` 的 `workers=4` 默认值 + `wiki.py` 的 `workers or 4` 两处硬编码 | 2026-09-22 配置审计补上，`_limits()` 第 4 位 |
 | `wiki.l2.workers` / `min_pages` / `domain_max` | 配了不生效 | `scripts/wiki_aggregate.py` 只认 argparse，默认值恰好等于配置值 | 已收口：命令行显式传值 > 配置 > 脚本常量 |
-| `wiki.enabled` | **曾是假开关**：没有任何消费点，置 false 照样触发 | 只定义未接线 | 2026-09-22 接入 `wiki_triggers._configured()`。**实测复核（2026-09-27）：消费点仍只有 `status()`**，自动触发链不经过它（`agentmemhub/**/*.py` 与 `scripts/**/*.py` 全量 grep `get("enabled"` 只有 7 处，wiki 层的唯一一处就在 `_configured()` 内）→ 「置 false 后触发器不再跑」这句目前只对状态报告成立。**待核实**：是设计上就该由 `wiki.update.enabled` 管自动触发、`wiki.enabled` 只管可用性，还是漏接线；在结论出来前，要停自动触发请关 `wiki.update.enabled` |
+| `wiki.enabled` | **曾是假开关**：只被 `_configured()`（status 用）读，置 false 照样触发 | 只定义未接线 | 2026-09-22 接入 `_configured()`；**2026-10-07 补上真正的拦截点** —— `wiki_triggers._run_locked()` 开头读它，false 时直接返回 skipped。2026-12-08 复核确认（`wiki_triggers.py` 的 `if not force and not _hub_config.config().wiki.get("enabled", True)`）|
 | `feed.convert.llm` / `feed.convert.ocr` / `feed.fetch.renderer` / `feed.depth_default` | **四个从未有过消费点的假开关**（能力还没做、开关先写好了）；更坏的是**报错文案也在指引它们**（`feed/converters/url.py` 曾让用户"置 `feed.fetch.renderer=playwright`"） | **审计根本没看见它们**：`agentmemhub.yaml.example` 当时**没有 `feed` 段**，而不在这两个文件里的键不在审计范围（见 §5.2 末行）—— 所以一路报"0 僵尸键" | 2026-10-15 **删除**，并把真正有消费点的 5 个键（`db` / `store_dir` / `kb_dir` / `fetch.timeout` / `accept.exts`）补进 example；报错文案同步改掉 |
 | `llm.thinking` / `llm.reasoning_effort` | 写进 yaml 读不到 | `llm` 段是**白名单过滤**，漏加进 `_LLM_SCALAR_KEYS` | 已加入白名单；注释里写明"新增 provider 开关务必同步" |
 
@@ -249,7 +249,7 @@
 2. **确认这个键有没有被上层覆盖**：`logs.files.<名>` 覆盖 `logs.rotate`；`rag.retrieval.callers.<名>` 覆盖 `recall_level`；`rag.retrieval.page.*` 覆盖档位；状态文件 `overrides` 覆盖 `wiki.update.*`；`llm` 的就地覆盖见 §3.2 形态③。
 3. **确认键真的被读**：跑 `check_config_keys.py`；若报 OK 仍不生效，回到 §5.2 逐条怀疑（同名不同段、被档位遮蔽、白名单外）。
 4. **确认进程重启了**：yaml 只读一次；常驻进程（MCP / 面板 / daemon）改完必须重启。
-5. **确认前置条件**：`wiki.*` 产线功能要求 `out_l1` / `out_l2` 都配（否则触发器的 `_targets()` 抛「未配置产出目录」）；`llm.*` 要求 `endpoint` / `api_key` / `model` 三项齐全功能才可用。**想停自动触发要关 `wiki.update.enabled`，不是 `wiki.enabled`**（见 §5.3）。
+5. **确认前置条件**：`wiki.*` 产线功能要求 `out_l1` / `out_l2` 都配（否则触发器的 `_targets()` 抛「未配置产出目录」）；`llm.*` 要求 `endpoint` / `api_key` / `model` 三项齐全功能才可用。**想停自动触发两条路都行**：`wiki.enabled`（总开关，`--force` 可绕过）或 `wiki.update.enabled`（只管自动触发）。见 §5.3。
 6. **确认模型侧就绪**：换了 `rag.active` 但没有向量（`rag.write.order` 没写它、也没 `reembed`）→ 检索拿不到该模型的结果。
 
 ## 6. 测试在哪

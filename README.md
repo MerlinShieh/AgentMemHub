@@ -197,7 +197,7 @@ AgentMemHub/
 │   ├── sync_llm_from_dsh.py      #   从 DSH 配置同步 LLM 接入参数（密钥只写本地 yaml）
 │   └── e2e/                      #   浏览器级端到端测试
 ├── eval/                         # 召回评测示例集（queries.example.yaml；私有集不入库）
-├── tests/                        # pytest（1466 项通过 / 1 项条件跳过；88 个测试文件）
+├── tests/                        # pytest（1686 项通过 / 1 项条件跳过；99 个测试文件）
 ├── docs/                         # 技术文档（架构全景/蒸馏/召回/wiki/模型选型/接口契约）
 ├── start.bat                     # 启动控制台（Windows）
 ├── ClearData.bat / ClearTest.bat # 清空数据 / 恢复干净测试环境
@@ -206,7 +206,7 @@ AgentMemHub/
 
 **接口文档**：对外接口（HTTP API / MCP 工具 / CLI）的完整契约见
 **[docs/API.md](./docs/API.md)**；服务运行时还有交互式文档 `/api/docs`（Swagger UI）
-与机器可读的 `/openapi.json`。
+与机器可读的 `/api/openapi.json`。
 
 **数据流（三阶段闭环）**
 
@@ -381,7 +381,7 @@ hits = store.search("登录", role="tool")          # 搜索工具事件
 | `clean [--source x] [--apply]` | 记忆清洗：删除系统注入事件（默认预览，`--apply` 才执行并重建 FTS/计数；sync 会自动只清变更会话）|
 | `score [--pending] [--limit N] [--dry-run] [--workers N] [--ids id1,id2] [--unscored-count] [--sync-episodes]` | ⚠️ **当前不生效**（入口已从控制台/面板隐藏；实测评为 neutral 居多且跑批全跳过，质量把关由蒸馏置信度 + 面板 👍/👎 承担）——命令保留备查。原功能：LLM 批量自动评分历史记忆（**增量优先**：pending_score 队列非空只评队列·定点读零全量枚举，队列空则先筛未评 id 再读正文；`--pending` 仅评队列，`--ids` 只评指定条（写后即评），`--unscored-count` 统计未评条数（只读 id），`--sync-episodes` 回填 episode.r_task；**三档 verdict 均记入跳过清单**——positive/negative 写 value、neutral 不写值但仍标记「已评」避免下次重评（dry-run 一律不记录）；网关**内容审核拒评（如智谱 1301）自动归 neutral 并记账**，不再每次卡该条报错；LLM 调用**强制直连**、不受系统代理影响，确需代理设 `AGENTMEMHUB_LLM_PROXY`）|
 | `rebuild [--mode repair\|rebuild]` | 补向量：给缺向量的记忆补嵌（repair）/ 全量重算（导入记忆后修复语义检索）|
-| `weight --ids id1,id2 [--value V]` | 记忆手动加权：锁定价值分（优先于自动聚合、不衰减）|
+| `weight <ref> [--value V] [--clear]` | 记忆手动加权：锁定价值分（优先于自动聚合、不衰减）。`<ref>` 是单条引用（`mcp_*` / `dst_*` / `unit:N`），**不支持逗号列表**；`--clear` 清除加权 |
 | `wiki --action failures\|retry --out DIR [--stage l1\|l2] [--src DIR_L1] [--workers N]` | **LLM Wiki 运维**：查看失败清单（按原因分类）/ 定向补跑失败项（只跑失败的，不全量重来）|
 | `wiki --action pending\|ignored\|drop\|restore` | **待更新记忆的查看与删除**：`pending` 列明细；`drop --ids a,b --mode soft`（不进 wiki、仍可召回）/ `--mode hard --confirm`（真删）；`ignored` 列已忽略；`restore` 取消 |
 | `wiki --action triggers\|trigger\|align\|update` | 触发器状态 / 手动触发 / 对齐审计（只读）/ 增量更新；`triggers --set-batch on\|off` **热改离线触发器总闸**（写 overrides，不用重启） |
@@ -895,7 +895,7 @@ uv run python -m agentmemhub llm-config --json   # 机器读
 | [docs/recall-fusion.md](docs/recall-fusion.md) | 多路召回融合的机制、算法与评测数据 |
 | [docs/memory-distillation.md](docs/memory-distillation.md) | 记忆蒸馏：切片 / 合并 / 去重 / 投影全流程 |
 | [docs/llm-wiki.md](docs/llm-wiki.md) | LLM Wiki 两级编译、增量更新、触发器、失败兜底与格式修复 |
-| [docs/batch-offline-plan.md](docs/batch-offline-plan.md) | **离线批处理（Batch API）接入计划**：决策记录 D1–D6、三段式流水线状态机、里程碑追踪与风险清单（**M0–M3 已落地并实测两轮端到端，M4 开关与 M5 触发器已接核心部分；剩 M6 收尾**） |
+| [docs/batch-offline-plan.md](docs/batch-offline-plan.md) | **离线批处理（Batch API）接入计划**：决策记录 D1–D6、三段式流水线状态机、里程碑追踪与风险清单（**M0–M6 全部完成**，2026-10-04 收尾：真凭据四轮实测、假 uploader e2e 已固化、`repair_model` 兜底已接） |
 | [docs/model-selection.md](docs/model-selection.md) | LLM 模型选型与定价（含免费档与跑批注意事项） |
 | [docs/API.md](docs/API.md) | 对外契约：HTTP / MCP / CLI（含错误语义与长任务约定） |
 | [docs/project-buckets.md](docs/project-buckets.md) | **项目分桶**：MCP 记忆为何按「项目」而非「按日」归组、DSH 编码规则、历史迁移做法与踩坑 |
