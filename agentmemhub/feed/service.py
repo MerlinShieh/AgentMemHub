@@ -497,8 +497,12 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
         res["doc_id"] = doc_id
         res["updated_existing"] = True
     try:
-        if prev_url is not None and prev_url.get("sha256") == sha:
-            # 同 URL 且字节没变 ⇒ 真幂等
+        if prev_url is not None and prev_url.get("sha256") == sha and not force:
+            # 同 URL 且字节没变 ⇒ 真幂等。**`force` 必须放行**（2026-12-08 修）：
+            # `reconvert()` / `retry()` 传的正是 `force=True` + raw 里的同一份字节，
+            # 它们要的是"用新转换器重跑转译"，不是"重新投喂"。此前这里忽略 force，
+            # 于是 URL 素材的「重转」永远返回"已投喂过"，转换器根本没跑，
+            # 而结果字段还是 `ok=True` —— 最隐蔽的一类失效。
             res.update(ok=True, skipped="duplicate", doc_id=prev_url["doc_id"],
                        title=prev_url.get("title") or "",
                        converter=prev_url.get("converter") or "",

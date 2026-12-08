@@ -588,6 +588,19 @@ def _submit_offline(*, hook: str, dirty: int, now: datetime,
                 "seconds": round(time.time() - t0, 1)}
 
     sub = ((res or {}).get("l2") or {}).get("offline_submitted") or {}
+    # 注释说"提交成功才打标记"，但此前**没有判断 sub** —— `step: "nothing"`
+    # （请用 batch-resubmit 重提）与 `step: "waiting"`（还在排队）也会消耗掉当日
+    # 时点档与首写档，而它们什么都没提交（2026-12-08 修）。
+    if not sub:
+        step = str((res or {}).get("step") or "unknown")
+        err = "离线提交未产生任务（step=%s）" % step
+        _audit({"event": "trigger_update_error", "hook": hook,
+                "channel": "offline", "error": err})
+        _mark_failed(err)
+        return {"checked": True, "hook": hook, "should_run": True,
+                "reasons": reasons, "dirty": dirty, "channel": "offline",
+                "updated": False, "fired": False, "error": err,
+                "seconds": round(time.time() - t0, 1)}
     # 提交成功才打标记 —— 与实时路径**共用同一套状态**。语义是"**一天一轮 wiki
     # 更新**，走哪条通道由优先级决定"；共用正是"离线优先"要的：离线跑过之后，
     # 当天实时的时点档与首写档就不再触发。
@@ -776,6 +789,25 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
             from agentmemhub.logs import audit_wiki
             audit_wiki({"event": "trigger_fired_skipped", "hook": hook,
                         "l1_failed": n_bad, "reasons": verdict["reasons"]})
+        except Exception:                   # noqa: BLE001 —— 审计旁路
+            pass
+        return out
+
+    # **早退但没真更新**也不能打标记（2026-12-08 修）：`update()` 有两处
+    # `updated: False` 的实质失败早退 —— 缺 manifest、以及"L2 基线落后但定位
+    # 不到可重编的域（请显式 full-run）"。它们没有 `l1` 键 ⇒ `n_bad == 0` ⇒
+    # 此前会消耗当日额度和 `first_write_daily`，并对外报 `fired: True`，
+    # 实则什么都没做。`aborted`（协作式中止/超时）同理。
+    # 把它和"L1 失败"归到同一类：宁可下轮再检查一次（幂等、便宜）。
+    if isinstance(upd, dict) and not upd.get("updated"):
+        msg = str(upd.get("message") or upd.get("aborted") or "未产生更新")[:200]
+        out["fired"] = False
+        out["fired_note"] = "update 未真正执行（不消耗触发额度）：%s" % msg
+        try:
+            from agentmemhub.logs import audit_wiki
+            audit_wiki({"event": "trigger_fired_skipped", "hook": hook,
+                        "reason": "not_updated", "message": msg[:300],
+                        "reasons": verdict["reasons"]})
         except Exception:                   # noqa: BLE001 —— 审计旁路
             pass
         return out

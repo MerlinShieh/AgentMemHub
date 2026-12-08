@@ -316,3 +316,21 @@ def test_体检_报告可读且P0提示退出码(tmp_path, cfg):
     assert "P0" in txt and "退出码 1" in txt
     # JSON 可序列化（CLI --json 用）
     assert json.loads(json.dumps(res, ensure_ascii=False))["p0"] >= 1
+
+def test_frontmatter_值里含三连横线也能解析():
+    """标题 / `source_ref` 里的 `---` 不能把 frontmatter 切断。
+
+    旧实现用 `text.split("---", 2)`：`https://x.com/a---b` 这种 slug 会让
+    切点落在引号中间 → `yaml.safe_load` 抛错 → 返回 `{}` → 健康素材被判
+    `fm_missing` + `doc_mismatch` 两条 P0，`feed lint` 的退出码门槛从此恒红。
+    """
+    import yaml
+
+    from agentmemhub.feed.lint import _fm_of
+
+    fm = {"title": "a---b", "origin": "external", "doc": "abc", "doc_time": 1,
+          "source_ref": "https://x.com/a---b"}
+    text = "---\n" + yaml.safe_dump(fm, allow_unicode=True) + "---\n\n正文"
+    got = _fm_of(text)
+    assert got.get("title") == "a---b", got
+    assert got.get("source_ref") == "https://x.com/a---b", got

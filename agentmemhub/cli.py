@@ -1388,7 +1388,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="只把各 episode 的 r_task 同步为受评 traces 的平均 value（让 viewer 评分标签显示真实分），不做 LLM 评估")
 
     prb = sub.add_parser("rebuild", help="补向量：给缺向量的记忆补嵌（repair；rag 写入即嵌入）")
-    prb.add_argument("--mode", default="repair", choices=("repair", "rebuild"))
+    prb.add_argument("--mode", default="repair", choices=("repair",),
+                     help="只支持 repair（补缺失向量）；全量重嵌用 `reembed --model`")
 
     pw = sub.add_parser("weight", help="记忆手动加权：锁定价值分（优先于自动聚合、不衰减）")
     pw.add_argument("ref", help="记忆引用：mcp_* / dst_* / unit:N（见面板或检索结果）")
@@ -1881,8 +1882,14 @@ def _register_memory_log_parser(sub) -> None:
         "memory-log", help="记忆操作事实流：查什么时候写了/读了什么记忆")
     pm.add_argument("--limit", type=int, default=50,
                     help="最多显示多少条（默认 50；0=全部）")
-    pm.add_argument("--event", default="", choices=["", "write", "read"],
-                    help="只看写入 / 只看读取")
+    # choices 要覆盖 memory.log 的**全部**事件：只放 write/read 时，
+    # `--event lifecycle_archive` 会被 argparse 直接拒绝，而文档早就写了
+    # 这几个新事件（2026-12-08 审计发现文档与实现不一致）。
+    pm.add_argument("--event", default="",
+                    choices=["", "write", "read", "conflict_detected",
+                             "lifecycle_archive", "lifecycle_restore",
+                             "lifecycle_conflict_resolve"],
+                    help="只看某个事件（写 / 读 / 冲突检测 / 归档 / 恢复 / 冲突处置）")
     pm.add_argument("--path", default="",
                     choices=["", "mcp", "http", "distill", "cli", "unknown"],
                     help="只看某个来源路径")

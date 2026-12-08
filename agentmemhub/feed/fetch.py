@@ -354,9 +354,24 @@ def localize_html_images(html: bytes, *, page_url: str, put_bytes,
                 warns.append("图片下载失败（HTTP %s）：%s" % (f.status, u[:70]))
         except Exception as e:              # noqa: BLE001 —— 单张失败不阻断整篇
             warns.append("图片下载失败：%s（%s）" % (u[:50], str(e)[:60]))
-    out = html
-    for u, rel in mapping.items():
-        out = out.replace(u.encode("utf-8"), rel.encode("utf-8"))
+    # **只替换 `<img src>` 那一段**（2026-12-08 修）：此前对整篇 HTML 做
+    # `bytes.replace(u, rel)`，而 `u` 是**没有长度下限**的相对 src —— 本地另存页
+    # 里 `<img src="1">` / `src="a"` 很常见（导出工具按序号命名），一次替换会把
+    # 正文里的所有数字 `1`、`<script>` 里的 JSON 全部改掉，抽出来的 markdown
+    # 直接是垃圾，而质量自评也不会发现（它基于同一份被改坏的 HTML）。
+    def _sub(m):
+        raw = m.group(1).decode("utf-8", "replace")
+        rel = mapping.get(raw)
+        if rel is None:
+            return m.group(0)
+        # `html` 是 bytes，回调必须返回 bytes
+        relb = rel.encode("utf-8")
+        g0 = m.group(0)
+        s, e = m.span(1)
+        rs, re_ = s - m.start(), e - m.start()
+        return g0[:rs] + relb + g0[re_:]
+
+    out = _HTML_IMG_RE.sub(_sub, html)
     return out, len(mapping), warns
 
 

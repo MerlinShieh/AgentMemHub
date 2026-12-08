@@ -489,6 +489,22 @@ def _logged_task(name: str, fn) -> Any:
     return _do
 
 
+def _submit_no_cancel(name: str, fn) -> Any:
+    """提交一个**没有取消检查点**的长任务（`cancelable=False`）。
+
+    `tasks.submit` 默认 `cancelable=True`，但取消只能靠任务自己在阶段边界检查
+    `meta["should_stop"]()`。ingest / push / score / clean / exclude / distill /
+    rebuild / wiki-retry 这几个任务的 `fn` 里**一次都没读过 meta**，于是：
+      · 点「请求取消」不生效（旗标置了没人看）；
+      · 任务其实**跑完了**，却被 `tasks._run` 的终态判定改成 `canceled`
+        +「未跑完」——前端还因此不刷新列表（自动刷新只认 `done`）。
+    对它们诚实的做法是不显示取消按钮、跑完就是 `done`。
+    （`/api/wiki/update` 有四个检查点，仍走默认的可取消路径。）
+    """
+    from agentmemhub.web import tasks
+    return tasks.submit(name, fn, cancelable=False)
+
+
 def _tail_wiki_log(emit, stop, job_id: str = "") -> None:
     """把 `logs/wiki.log` 的新增进度事件实时 emit 出去（供长任务显示日志 + 进度条）。
 
@@ -1575,7 +1591,7 @@ def create_app(db_path: Path | None = None):
         from agentmemhub import logs
         from agentmemhub.web import tasks
         name = f"提取会话入库{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_ingest_fn(cli, adapters, source, signature)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1591,7 +1607,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"写入记忆索引{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(name, _run_push_fn(cli, source)))
+        job = _submit_no_cancel(name, _logged_task(name, _run_push_fn(cli, source)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
         logs.record(f"提交任务：{name}（id={job['id']}）")
@@ -1628,7 +1644,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"自动评分历史记忆{'（上限 ' + str(limit) + ' 条）' if limit else ''}"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_score_fn(cli, limit, dryRun)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1642,7 +1658,7 @@ def create_app(db_path: Path | None = None):
         from agentmemhub import logs
         from agentmemhub.web import tasks
         name = f"清洗注入数据{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_clean_fn(cli, source)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1655,7 +1671,7 @@ def create_app(db_path: Path | None = None):
         from agentmemhub import logs
         from agentmemhub.web import tasks
         name = f"批量排除记忆（{len(body.items)} 个会话）"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_exclude_fn(body.items, body.turn_key)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1678,7 +1694,7 @@ def create_app(db_path: Path | None = None):
                 detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = ("记忆蒸馏" + ("（预览）" if dryRun else "")
                 + (f"（{source}）" if source else ""))
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_distill_fn(source, limit, dryRun)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1687,7 +1703,7 @@ def create_app(db_path: Path | None = None):
 
     @app.post("/api/admin/rebuild", summary="补 / 重建向量（长任务）")
     def api_admin_rebuild(mode: str = Query(default="repair",
-                                            pattern="^(repair|rebuild)$",
+                                            pattern="^(repair)$",
                                             description="repair=只补缺失向量；rebuild=全量重算")):
         """补向量：给缺向量的记忆补嵌（后台任务，逐轮进度）。"""
         from agentmemhub import logs, engine_api
@@ -1695,7 +1711,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"补向量（{mode}）"
-        job = tasks.submit(name, _logged_task(name, _run_rebuild_fn(mode)))
+        job = _submit_no_cancel(name, _logged_task(name, _run_rebuild_fn(mode)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
         logs.record(f"提交任务：{name}（id={job['id']}）")
@@ -1768,7 +1784,7 @@ def create_app(db_path: Path | None = None):
             raise HTTPException(status_code=400,
                                 detail="第二级补跑需要 src（第一级产出目录）")
         name = f"LLM Wiki 补跑失败项（{stage or '全部'}）"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_wiki_retry_fn(out, stage, src, workers)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")

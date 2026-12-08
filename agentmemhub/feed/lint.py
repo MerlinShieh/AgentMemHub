@@ -16,6 +16,7 @@ CLI 在 P0 > 0 时返回**非零退出码**，可直接当提交/巡检门槛。
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +25,19 @@ REQUIRED_FM = ("title", "origin", "doc", "doc_time")
 _LEVEL_ORDER = {"P0": 0, "P1": 1, "P2": 2}
 
 
+#: frontmatter 的定界行：**独占一行**的 `---`（可带尾随空白）。
+#: 不能用 `text.split("---", 2)` —— 标题或 `source_ref` 里出现连续短横线
+#: （`https://x.com/a---b` 很常见）就会从引号中间切断，`yaml.safe_load` 抛错
+#: ⇒ 返回 `{}` ⇒ 健康素材被判成两条 P0（`fm_missing` + `doc_mismatch`），
+#: `feed lint` 的退出码门槛从此恒红（2026-12-08 审计发现）。
+_FM_FENCE = re.compile(r"(?m)^---[ \t]*$")
+
+
 def _fm_of(text: str) -> dict:
     """解析 kb 页面的 frontmatter（YAML 块）。解析不了返回空 dict。"""
     if not text.startswith("---"):
         return {}
-    parts = text.split("---", 2)
+    parts = _FM_FENCE.split(text, maxsplit=2)
     if len(parts) < 3:
         return {}
     try:
