@@ -38,7 +38,7 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(batch_ops, "make_client",
                         lambda: (fake, {"model": "mimo-v2.6-flash"}))
 
-    c = TestClient(create_app(tmp_path / "idx.db"))
+    c = TestClient(create_app(tmp_path / "idx.db"), base_url="http://127.0.0.1:8086")
     c.fake = fake                                          # type: ignore[attr-defined]
     c.out = tmp_path                                       # type: ignore[attr-defined]
     return c

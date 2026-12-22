@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -60,6 +61,31 @@ def _cli_log(msg: str, level: str = "info") -> None:
 _MTIME_TOL = 5.0
 
 
+def _ingest_disabled(out: Any = None) -> bool:
+    """采集总闸是否关闭（`ingest.enabled`，**默认 false**）。
+
+    关闭时打印一次说明并返回 True，调用方据此**退出 0** —— 未启用是配置选择，
+    不是失败。把"配置里主动关掉的功能"报成非 0 退出码，会让 cron 与巡检永远
+    红着，最后大家对红灯麻木（这正是「命令行成败靠退出码」那条规则的**反面**：
+    退出码要表达"这次执行有没有问题"，而不是"这个功能开没开"）。
+    """
+    from agentmemhub import config
+    # 宽松默认：**读不到开关就当开启**（=加入开关之前的行为）。原因是测试里
+    # 常把 `config.config` 换成只模拟少数方法的替身（`test_clean` / `test_incremental`
+    # 的 `_CfgStub`）—— 让新增的配置键去崩别人的替身，等于每加一个键就要改一批
+    # 无关测试；而"少拦一次"只是退回旧行为，不会造成数据损坏。真实 `Config`
+    # 上这是 property（`config.Config.ingest_enabled`），该拦的地方一定会拦。
+    if getattr(config.config(), "ingest_enabled", True):
+        return False
+    (out or _stdout)(
+        "采集链路已关闭（agentmemhub.yaml: ingest.enabled = false，这是默认值）。\n"
+        "  · 本项目现在以 MCP 直写记忆为主，「导入其他 Agent 会话」是可选项；\n"
+        "  · 记忆写入 / 召回 / wiki 编译都不受影响，无需担心；\n"
+        "  · 确实需要采集时，把 ingest.enabled 设为 true 再执行本命令。")
+    _cli_log("采集总闸关闭（ingest.enabled=false），命令跳过")
+    return True
+
+
 def run_ingest(sources: list[str], signature: str = "", *,
                full: bool = False, stdout: Any = None) -> tuple[int, int]:
     """提取指定 source 列表并入库（CLI 与控制台共用）。返回 (会话数, 事件数)。
@@ -75,6 +101,8 @@ def run_ingest(sources: list[str], signature: str = "", *,
     """
     from agentmemhub import config, watermarks
     out = stdout or _stdout
+    if _ingest_disabled(out):
+        return 0, 0
     store = Store()
     total_conv = 0
     total_ev = 0
@@ -360,6 +388,8 @@ def run_sync(*, source: str = "", vectorize: bool = True,
     """
     from agentmemhub import adapters, config, engine_api, watermarks
 
+    if _ingest_disabled():
+        return
     sources = [source] if source else [a.source for a in adapters.all_adapters()]
     run_ingest(sources, full=full)
     if not vectorize:
@@ -398,6 +428,25 @@ def run_sync(*, source: str = "", vectorize: bool = True,
                  f"failed={r.get('failed', 0)}")
     finally:
         store.close()
+
+    # 最后收割已过期条目的投影（TTL，设计见 docs/memory-lifecycle.md §15.4）。
+    # **必须放在向量化之后**：`_vectorize_stage` 走的是摄取链路
+    # （`run_ingest_multi` 只认源库，不知道 `expires_at`），它会把过期条目
+    # **重新嵌回** `units` —— 放在这一步之前收拾，等于没收拾。
+    # 失败只告警：过期退场是旁路，不该让 sync 判失败（`failed` 统计不含它）。
+    try:
+        from agentmemhub import distill as _distill
+        from agentmemhub import rag_bridge as _rb
+        from agentmemhub.rag.memstore import open_index
+        idx = open_index(_rb.settings().index_db)
+        try:
+            ex = _distill.expire_units(idx)
+        finally:
+            idx.close()
+        if ex["removed"]:
+            _stdout(f"已回收过期条目的投影 {ex['removed']} 条")
+    except Exception as e:                     # noqa: BLE001
+        _cli_log(f"过期投影收割失败：{e}", level="warn")
 
 
 def cmd_sync(args) -> None:
@@ -477,8 +526,21 @@ def _csv_ids(v: str) -> set[str]:
     return {x.strip() for x in v.split(",") if x.strip()}
 
 
-def cmd_score(args) -> None:
-    """LLM 批量自动评分历史记忆（三轴评估 → feedback 写入）。"""
+def _score_rc(r: dict) -> int:
+    """评分结果 → 退出码。
+
+    为什么不能只打印不返回：`score` 常被 cron / 脚本调用，**成败只能靠退出码**。
+    原先哪怕 100% 评估失败（比如 key 失效全是 401）也返回 0，于是自动化侧永远
+    认为"评分正常"，等到发现库里 `r_human` 一直是空的时候已经过了很久。
+    """
+    return 1 if int(r.get("errors") or 0) > 0 else 0
+
+
+def cmd_score(args) -> int:
+    """LLM 批量自动评分历史记忆（三轴评估 → feedback 写入）。
+
+    返回退出码：0 = 全部成功或无事可做；1 = 调用失败 / 有记忆评分出错。
+    """
     if args.pending:
         from agentmemhub import config, watermarks
         from agentmemhub.scoring import run_score_all
@@ -489,8 +551,9 @@ def cmd_score(args) -> None:
         st = watermarks.load_state(data_dir)
         ids = watermarks.take_pending_score(st)
         if not ids:
-            _stdout("无待评分记忆（sync 推送成功后自动入队，此处消费）")
-            return
+            _stdout("无待评分记忆（sync 推送成功后自动入队，此处消费；"
+                    "采集关闭时本队列会一直是空的）")
+            return 0
         _stdout(f"待评分 {len(ids)} 条（pending_score 队列）…")
         try:
             r = run_score_all(emit=_emit,
@@ -507,7 +570,8 @@ def cmd_score(args) -> None:
         except Exception as e:
             _stdout(f"评分失败（队列保留，重跑 score --pending 即可重试）：{e}")
             _cli_log(f"score --pending 失败 → {e}", level="error")
-        return
+            return 1
+        return _score_rc(r)
     if args.unscored_count:
         from agentmemhub.scoring import count_unscored
         try:
@@ -517,7 +581,8 @@ def cmd_score(args) -> None:
         except Exception as e:
             _stdout(f"统计失败：{e}")
             _cli_log(f"score --unscored-count 失败 → {e}", level="error")
-        return
+            return 1
+        return 0
     if args.sync_episodes:
         from agentmemhub.scoring import sync_episode_r_task
         try:
@@ -527,7 +592,8 @@ def cmd_score(args) -> None:
         except Exception as e:
             _stdout(f"同步失败：{e}")
             _cli_log(f"score --sync-episodes 失败 → {e}", level="error")
-        return
+            return 1
+        return 0
     from agentmemhub.scoring import run_score_all, run_score_incremental
 
     def _emit(s: str) -> None:
@@ -550,13 +616,185 @@ def cmd_score(args) -> None:
                 + (f" missing={r['missing']}" if r.get("missing") else "")
                 + ("（dry-run，未写入）" if r["dryRun"] else ""))
         _cli_log(f"score({mode}) → {r}")
+        if int(r.get("errors") or 0) > 0:
+            _stdout("提示：失败原因见上方逐条输出。若全是 401 / Unauthorized，"
+                    "是 LLM 凭据或端点失效（agentmemhub.yaml 的 llm 段），"
+                    "与评分逻辑无关 —— 蒸馏用的是同一条链路，会一起失败。")
     except Exception as e:
         _stdout(f"评分失败：{e}")
         _cli_log(f"score 失败 → {e}", level="error")
+        return 1
+    return _score_rc(r)
 
 
-def cmd_distill(args) -> None:
+def cmd_stale(args) -> int:
+    """低价值记忆报表：N 天零召回命中的记忆清单（生命周期清理候选）。
+
+    只报告、不删除——清理动作走既有入口（待更新记忆软/硬删除、面板勾选）。
+    口径见 `agentmemhub/rag/recall_stats.py` 模块头（"记忆"= 蒸馏投影 +
+    Agent 直写；"命中"= 检索最终返回；命中统计自该模块落地开始积累）。
+    """
+    import datetime as _dt
+    from agentmemhub.rag.recall_stats import stale_memories
+    from agentmemhub.paths import index_db
+
+    days = max(1, int(args.days))
+    try:
+        rows = stale_memories(index_db(),
+                              days=days, limit=args.limit)
+    except Exception as e:
+        _stdout(f"报表失败：{e}")
+        _cli_log(f"stale 失败 → {e}", level="error")
+        return 1
+    _cli_log(f"stale --days {days} → {len(rows)} 条")
+    if args.json:
+        import json as _json
+        for r in rows:
+            r["age_days"] = max(0, (int(time.time()) - int(r["time"])) // 86400)
+        _stdout(_json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    if not rows:
+        _stdout(f"没有「创建满 {days} 天且最近 {days} 天零召回命中」的记忆。")
+        return 0
+    _stdout(f"「创建满 {days} 天且最近 {days} 天零召回命中」的记忆共 {len(rows)} 条"
+            "（按 价值×新鲜度 升序，最该复核的在前；仅报告，不删除。"
+            "命中统计自 2026-11-06 起积累，此前老记忆均视为未命中，属预期）：\n")
+    for r in rows:
+        t = _dt.datetime.fromtimestamp(int(r["time"])).strftime("%Y-%m-%d")
+        val = r["value"]
+        val_s = "?" if val is None else f"{float(val):.2f}"
+        fresh = r.get("freshness")
+        fresh_s = "" if fresh is None else f"  fresh={float(fresh):.2f}"
+        text = (r["text"] or "").replace("\n", " ")
+        # 有未处置冲突的排在前面并打标记（M3.1 的 tier）——这类不是"该归档"，
+        # 而是"先去冲突队列定夺"，所以只标注、不改变默认动作。
+        tier_s = "  [有未处置冲突]" if r.get("tier") == "conflict_old" else ""
+        _stdout(f"  [{r['id']}] {r['src_id']}  {t}  value={val_s}{fresh_s}"
+                f"  hits={r['hit_count']}{tier_s}  {text[:80]}")
+    return 0
+
+
+def cmd_conflicts(args) -> int:
+    """记忆冲突：规则层检测「旧结论被新结论取代」（只标记不执行）。
+
+    处置动作（superseded/kept_both/dismissed）由人工指定；
+    `superseded` 归档旧方 = `manual_value` 锁 0（撤出召回面、可清加权恢复）。
+    """
+    from agentmemhub import conflicts as cf
+    from agentmemhub.rag.config import load_settings
+    from agentmemhub.rag.ingest import open_index
+
+    settings = load_settings()
+    try:
+        conn = open_index(settings.index_db)
+    except Exception as e:
+        _stdout(f"打不开索引库：{e}")
+        _cli_log(f"conflicts 打开索引库失败 → {e}", level="error")
+        return 1
+    try:
+        if args.resolve is not None:
+            if not args.action:
+                _stdout("需要 --action superseded|kept_both|dismissed")
+                return 1
+            try:
+                r = cf.resolve(conn, args.resolve, args.action,
+                               reason=args.reason)
+            except (KeyError, ValueError) as e:
+                _stdout(f"处置失败：{e}")
+                _cli_log(f"conflicts --resolve 失败 → {e}", level="error")
+                return 1
+            _stdout(("已处置：" if r.get("changed") else "未变更：")
+                    + f"冲突 #{r['id']} → {r['status']}"
+                    + ("（旧方已归档：召回层 ⭐锁0 退场"
+                       + ("，wiki 编译层已标记不进页面"
+                          if r.get("distilled_tagged")
+                          else "；但未找到蒸馏表对应行，wiki 侧未标记")
+                       + "；清除加权可恢复）"
+                       if r.get("old_archived") else "")
+                    + (f"\n{r['note']}" if r.get("note") else ""))
+            if r.get("old_archived"):
+                _stdout("提示：受影响页面会在下次 wiki 增量更新时重编摘掉旧结论"
+                        "（align 会把它判成 removed 并触发）。")
+            _cli_log(f"conflicts resolve {args.resolve} → {r}")
+            return 0
+
+        if args.from_wiki:
+            from agentmemhub import config as hub_config
+            from agentmemhub import conflicts as cfw
+            l2 = (args.l2_dir or (hub_config.config().wiki or {}).get("out_l2")
+                  or "").strip()
+            if not l2:
+                _stdout("未配置 wiki.out_l2，请用 --l2-dir 指定 L2 产物目录")
+                return 1
+            _stdout(f"从 L2 页面解析矛盾/取代标注：{l2}")
+            try:
+                st = cfw.ingest_wiki_annotations(conn, l2)
+            except Exception as e:
+                _stdout(f"解析失败：{e}")
+                _cli_log(f"conflicts --from-wiki 失败 → {e}", level="error")
+                return 1
+            _stdout(f"标注 {st['annotations']} 条 → 澄清类 {st['clarified']} 条跳过、"
+                    f"可落表 {st['mapped']} 条、编号过多待复核 {st['ambiguous']} 条、"
+                    f"无法解析 {st['unresolved']} 条；"
+                    f"新增冲突 {st['inserted']} 条（已存在 {st['skipped']} 条）")
+            _cli_log(f"conflicts from-wiki → {st}")
+            return 0
+
+        if args.scan:
+            if args.reset:
+                n = cf.reset(conn)
+                _stdout(f"已清空冲突表（{n} 条），重新扫描…")
+            _stdout("存量扫描中（每条记忆一次近邻查询，纯 SQL 不加载模型）…")
+
+            def _prog(i: int, total: int) -> None:
+                _stdout(f"  [{i}/{total}]")
+            try:
+                st = cf.scan(conn, vec_table=settings.active_spec.vec_table,
+                             progress=_prog)
+            except Exception as e:
+                _stdout(f"扫描失败：{e}")
+                _cli_log(f"conflicts --scan 失败 → {e}", level="error")
+                return 1
+            _stdout(f"扫描完成：检查 {st['scanned']} 条，新增疑似冲突 "
+                    f"{st['pairs']} 对（conflict {st.get('conflict', 0)} / "
+                    f"evolution {st.get('evolution', 0)}）"
+                    + (f"，清掉双投影误报 {st['purged_dual']} 对"
+                       if st.get("purged_dual") else "")
+                    + (f"，失败 {st['errors']} 条" if st.get("errors") else ""))
+            _cli_log(f"conflicts scan → {st}")
+            return 1 if st.get("errors") else 0
+
+        # 默认：列出
+        rows = cf.list_conflicts(conn, status=args.status, limit=args.limit)
+        agg = cf.stats(conn)
+        _cli_log(f"conflicts list status={args.status} → {len(rows)} 条")
+        if args.json:
+            _stdout(json.dumps({"stats": agg, "items": rows},
+                               ensure_ascii=False, indent=1))
+            return 0
+        if not rows:
+            _stdout(f"没有状态为 {args.status or '任意'} 的冲突。"
+                    f"（累计 {agg['total']} 条：{agg['by_status']}）")
+            return 0
+        _stdout(f"冲突 {len(rows)} 条（累计 {agg['total']}：{agg['by_status']}）\n")
+        for r in rows:
+            kind = "语义冲突" if r["kind"] == "conflict" else "版本演进"
+            _stdout(f"  #{r['id']} [{kind}] sim={r['similarity']:.3f}  {r['rule_hit']}")
+            _stdout(f"      新 #{r['unit_new']} {r['new_src']}: "
+                    f"{(r['new_text'] or '').replace(chr(10), ' ')[:90]}")
+            _stdout(f"      旧 #{r['unit_old']} {r['old_src']}: "
+                    f"{(r['old_text'] or '').replace(chr(10), ' ')[:90]}")
+        _stdout("\n处置：conflicts --resolve <id> --action "
+                "superseded|kept_both|dismissed [--reason 说明]")
+        return 0
+    finally:
+        conn.close()
+
+
+def cmd_distill(args) -> int:
     """记忆蒸馏：原始会话 → 结构化记忆（LLM 提炼，幂等 + fail-open）。
+
+    返回退出码：0 = 跑完（含"无可蒸馏内容"）；1 = 参数错 / 未执行 / 有条目失败。
 
     详见 docs/memory-distillation.md；用 --dry-run 可先预览产物与成本。
     """
@@ -572,7 +810,7 @@ def cmd_distill(args) -> None:
                 only.add((s.strip(), c.strip()))
         if not only:
             _stdout("--only 格式应为 source:conversation_id（逗号分隔多个）")
-            return
+            return 1
     settings = rag_bridge.settings()
     mode = "dry-run（不落库）" if args.dry_run else "落库"
     _stdout(f"记忆蒸馏开始（{mode}）…")
@@ -582,12 +820,14 @@ def cmd_distill(args) -> None:
     if r.get("error"):
         _stdout(f"蒸馏未执行：{r['error']}")
         _cli_log(f"distill 未执行 → {r['error']}", level="warn")
-        return
+        return 1
     _stdout(json.dumps(r, ensure_ascii=False, indent=1))
     _cli_log(f"distill({mode}) → {r}")
+    # 单条失败不影响其余条目（fail-open），但整次运行应能让 cron/CI 察觉
+    return 1 if int(r.get("failed") or 0) else 0
 
 
-def cmd_weight(args) -> None:
+def cmd_weight(args) -> int:
     """记忆手动加权：锁定价值分（优先于自动聚合值，且不随时间衰减）。
 
     ref 支持三种引用：内容锚（mcp_*）、蒸馏锚（dst_*）、unit 编号（unit:N 或纯数字）。
@@ -603,7 +843,7 @@ def cmd_weight(args) -> None:
         uid = rag_bridge.resolve_unit_id(conn, args.ref)
         if uid is None:
             _stdout(f"未找到记忆：{args.ref}")
-            return
+            return 1
         row = conn.execute(
             "SELECT value, manual_value FROM unit_values WHERE unit_id=?",
             (uid,)).fetchone()
@@ -614,9 +854,12 @@ def cmd_weight(args) -> None:
             _stdout(f"✓ 已清除手动加权（unit={uid}，回到自动值 "
                     f"{r['effective']:.2f}）")
         elif args.value is not None:
-            if not 0.0 <= args.value <= 1.0:
-                _stdout("--value 须在 0~1 之间")
-                return
+            if args.value == 0:
+                _stdout("--value 0 不再代表加权：要归档请走生命周期入口（双层退场）")
+                return 2
+            if not 0.0 < args.value <= 1.0:
+                _stdout("--value 须在 (0, 1] 之间")
+                return 2
             r = memstore.set_manual_value(conn, uid, args.value)
             _stdout(f"✓ 已锁定权重 {args.value}（unit={uid}，"
                     f"自动值 {auto if auto is not None else '无'}）")
@@ -627,6 +870,7 @@ def cmd_weight(args) -> None:
             auto_s = f"{auto:.2f}" if auto is not None else "无"
             _stdout(f"unit={uid}  自动值={auto_s}  {state}  生效值={eff_s}")
         _cli_log(f"weight {args.ref} → value={args.value} clear={args.clear}")
+        return 0
     finally:
         conn.close()
 
@@ -844,14 +1088,14 @@ def cmd_wiki(args) -> int:
     # ---- index-pages（页面层投影：L2 知识页 → 召回面）----
     if args.action == "index-pages":
         from agentmemhub import wiki_index
-        from agentmemhub.rag.config import load_settings
         from agentmemhub.rag.ingest import open_index
         from agentmemhub import config as _cfg
+        from agentmemhub.paths import index_db
         l2 = args.out or (_cfg.config().wiki.get("out_l2") or "")
         if not l2:
             print("需要 --out 指定 L2 产出目录（或在 yaml 配置 wiki.out_l2）")
             return 2
-        idx = open_index(load_settings().index_db)
+        idx = open_index(index_db())
         try:
             r = wiki_index.project_pages(idx, wiki_index.page_roots(l2))
         finally:
@@ -863,9 +1107,9 @@ def cmd_wiki(args) -> int:
     # ---- backfill-manual（历史 Agent 直写记忆回填蒸馏表）----
     if args.action == "backfill-manual":
         from agentmemhub import distill as _distill
-        from agentmemhub.rag.config import load_settings
         from agentmemhub.rag.ingest import open_index
-        idx = open_index(load_settings().index_db)
+        from agentmemhub.paths import index_db
+        idx = open_index(index_db())
         try:
             res = _distill.backfill_agent_memories(idx)
         finally:
@@ -894,6 +1138,10 @@ def cmd_wiki(args) -> int:
         wiki_triggers.mark_update_finished(
             hook="manual", updated=bool((res or {}).get("updated")))
         print(_j.dumps(res, ensure_ascii=False, indent=2, default=str))
+        if res.get("busy") or res.get("aborted") or res.get("error"):
+            return 1
+        if not res.get("updated") and "无需" not in str(res.get("message") or ""):
+            return 1                          # 缺清单/定位不到域等是未完成，不是成功
         return 0
 
     # ---- full-run（全量重跑：重新归域 + 全部域重编 + 覆盖写盘）----
@@ -929,7 +1177,12 @@ def cmd_wiki(args) -> int:
         res = wiki.retry_all(out_dir=args.out, src=args.src,
                              workers=args.workers)
     print(_json.dumps(res, ensure_ascii=False, indent=2, default=str))
-    return 0
+    bad = False
+    for v in res.values():
+        if isinstance(v, dict) and (v.get("failed") or v.get("aborted")
+                                     or v.get("error")):
+            bad = True
+    return 1 if bad else 0
 
 
 def _cmd_wiki_batch(args) -> int:
@@ -1054,18 +1307,35 @@ def cmd_memory_log(args) -> int:
                             _time.localtime(float(r.get("ts") or 0)))
         ev = r.get("event")
         if ev == "write":
-            print("%s [写·%s] id=%s %s/%s %s ← %s  (%d 字)" % (
+            # 来源会话：**真实会话**（`dsh:<会话 ID>`），只做溯源，与按日分桶的
+            # conversation_id 是两回事。括号里标出值是**谁给的**——
+            # `param` 调用方显式传入（可信）／`inferred` 服务端推断（可能因多会话
+            # 并发而偏）／缺省为空即改造前的历史记录（当时压根没记，不可回填）。
+            sid = str(r.get("source_session_id") or "")
+            origin = str(r.get("source_session_origin") or "")
+            sess = ""
+            if sid:
+                short = sid if len(sid) <= 30 else sid[:29] + "…"
+                sess = "  [会话 %s%s]" % (short, ("（%s）" % origin) if origin else "")
+            # 显式过期（`ttl_days`，设计见 memory-lifecycle.md §15）：0/缺省 = 永久。
+            # 记的是**天数**而非到期 epoch —— 后者只有机器看得懂。
+            ttl = int(r.get("ttl_days") or 0)
+            sess += "  [TTL %d 天]" % ttl if ttl else ""
+            print("%s [写·%s] id=%s %s/%s %s ← %s  (%d 字)%s" % (
                 ts, r.get("path") or "?", r.get("memory_id"),
                 r.get("source") or "?", r.get("type") or "?",
                 (r.get("content") or "").replace("\n", " ")[:64],
-                r.get("result") or "", r.get("chars") or 0))
+                r.get("result") or "", r.get("chars") or 0, sess))
         elif ev == "read":
             print("%s [读·%s] q=%r 命中 %s 条 %s" % (
                 ts, r.get("path") or "?", (r.get("query") or "")[:36],
                 r.get("hits"), r.get("kinds") or ""))
         else:
+            # 生命周期事件（archive / restore / conflict_detected 等）走这里：
+            # 优先用落盘时已生成的单行摘要，比整条 JSON 截断可读得多。
             print("%s [%s] %s" % (ts, ev,
-                                  _json.dumps(r, ensure_ascii=False)[:160]))
+                                  (r.get("msg") or _json.dumps(
+                                      r, ensure_ascii=False))[:160]))
     print("\n共 %d 条（%s）" % (len(rows), _logs.memory_audit_file()))
     return 0
 
@@ -1102,13 +1372,15 @@ def cmd_snapshot(args) -> int:
             return 2
         try:
             r = snapshot.restore(args.snapshot_id, wiki_only=args.wiki_only,
-                                 db_only=args.db_only,
-                                 force=getattr(args, "force", False))
-        except RuntimeError as e:
-            # 「索引库正在被使用」是可预期的拒绝，按用法错误返回 2，
+                                 db_only=args.db_only)
+        except (RuntimeError, ValueError) as e:
+            # 快照缺失/损坏、索引库忙都是可预期的拒绝，按用法错误返回 2，
             # 不要把 traceback 甩给用户
             print(str(e))
             return 2
+        if not r.get("restored"):
+            print("回滚没有恢复任何部件，不能视为成功")
+            return 1
         print(_json.dumps(r, ensure_ascii=False, indent=2))
         print("回滚完成。当前状态已自动保存为保护快照：", r["guard_snapshot"])
         return 0
@@ -1117,6 +1389,12 @@ def cmd_snapshot(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agentmemhub", description="AgentMemHub 统一 Agent 会话提取")
+    # 配置目录：**父级** parser 加，子命令自动继承（不用逐个 add_argument）。
+    # `default` 取环境变量，`main()` 再把解析结果写回环境变量 —— 因为
+    # `Config` 只认环境变量（进程内多处直接 `Config()`），没有别的传参通道。
+    p.add_argument("--config-dir", default=os.environ.get("AGENTMEMHUB_CONFIG_DIR", ""),
+                   help="配置目录（内含 agentmemhub.yaml；等价于设 AGENTMEMHUB_CONFIG_DIR，"
+                        "优先级高于项目根 agentmemhub.yaml、低于 AGENTMEMHUB_CONFIG）")
     sub = p.add_subparsers(dest="command")
 
     pi = sub.add_parser("ingest", help="提取所有 adapter 并入库（默认会话级增量）")
@@ -1192,7 +1470,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="只把各 episode 的 r_task 同步为受评 traces 的平均 value（让 viewer 评分标签显示真实分），不做 LLM 评估")
 
     prb = sub.add_parser("rebuild", help="补向量：给缺向量的记忆补嵌（repair；rag 写入即嵌入）")
-    prb.add_argument("--mode", default="repair", choices=("repair", "rebuild"))
+    prb.add_argument("--mode", default="repair", choices=("repair",),
+                     help="只支持 repair（补缺失向量）；全量重嵌用 `reembed --model`")
 
     pw = sub.add_parser("weight", help="记忆手动加权：锁定价值分（优先于自动聚合、不衰减）")
     pw.add_argument("ref", help="记忆引用：mcp_* / dst_* / unit:N（见面板或检索结果）")
@@ -1208,6 +1487,37 @@ def build_parser() -> argparse.ArgumentParser:
                     help="最多处理多少个会话（按正文量降序，0=全部）")
     pd.add_argument("--dry-run", action="store_true",
                     help="只蒸馏不落库（预览产物与成本，可反复执行）")
+
+    pst = sub.add_parser("stale",
+                         help="低价值记忆报表：N 天零召回命中的记忆清单（清理候选，只报告不删除）")
+    pst.add_argument("--days", type=int, default=90,
+                     help="观察窗口天数（默认 90：创建满 N 天且最近 N 天零命中）")
+    pst.add_argument("--limit", type=int, default=200, help="最多列出条数（默认 200）")
+    pst.add_argument("--json", action="store_true", help="以 JSON 输出（机器读/面板对接）")
+
+    pcf = sub.add_parser(
+        "conflicts",
+        help="记忆冲突：找出被新结论取代的旧记忆（规则层，只标记不执行）")
+    pcf.add_argument("--scan", action="store_true",
+                     help="存量扫描：对全部记忆类 unit 做近邻比对（分钟级，纯 SQL 不加载模型）")
+    pcf.add_argument("--from-wiki", action="store_true",
+                     help="从 L2 页面正文解析已有的「⚠️ 矛盾 / 取代关系」标注并落表"
+                          "（语义级判断的沉淀，零提示词改动）")
+    pcf.add_argument("--l2-dir", default="",
+                     help="L2 产物目录（默认取配置 wiki.out_l2）")
+    pcf.add_argument("--reset", action="store_true",
+                     help="扫描前清空冲突表（规则调整后重扫用；已处置记录也会清掉）")
+    pcf.add_argument("--list", action="store_true", help="列出冲突（默认动作）")
+    pcf.add_argument("--resolve", type=int, default=None,
+                     help="处置指定冲突 id")
+    pcf.add_argument("--action", default="",
+                     choices=("", "superseded", "kept_both", "dismissed"),
+                     help="处置动作：superseded=归档旧方（可逆）/ kept_both=都保留 / dismissed=误报")
+    pcf.add_argument("--reason", default="", help="处置原因（写入审计）")
+    pcf.add_argument("--status", default="open",
+                     help="按状态筛选（open / superseded / kept_both / dismissed；空=全部）")
+    pcf.add_argument("--limit", type=int, default=50, help="最多列出条数（默认 50）")
+    pcf.add_argument("--json", action="store_true", help="以 JSON 输出")
 
     _register_snapshot_parser(sub)
     _register_memory_log_parser(sub)
@@ -1568,6 +1878,12 @@ def main() -> int:
     # 这对 feed 是硬伤（路径与 flag 的书写顺序很自然），所以只对 feed 把落下的
     # token 补回去；其余子命令**保持严格**，不能把拼错的参数吞掉。
     args, unknown = parser.parse_known_args()
+    # 把 `--config-dir` 落成环境变量：`Config()` 在进程内被各处直接实例化
+    # （CC 导入、面板、脚本），没有别的传参通道。绝对化后再写回 ——
+    # 相对路径一旦被 cwd 之外的代码用到就会漂。
+    _cdir = str(getattr(args, "config_dir", "") or "").strip()
+    if _cdir:
+        os.environ["AGENTMEMHUB_CONFIG_DIR"] = str(Path(_cdir).expanduser().resolve())
     if unknown:
         if getattr(args, "command", "") == "feed":
             args.args = list(getattr(args, "args", []) or []) + list(unknown)
@@ -1586,6 +1902,8 @@ def main() -> int:
         "serve": cmd_serve, "mcp": cmd_mcp,
         "sync": cmd_sync, "clean": cmd_clean, "score": cmd_score, "rebuild": cmd_rebuild,
         "distill": cmd_distill, "weight": cmd_weight,
+        "stale": cmd_stale,
+        "conflicts": cmd_conflicts,
         "wiki": cmd_wiki,
         "feed": cmd_feed,
         "snapshot": cmd_snapshot,
@@ -1652,8 +1970,14 @@ def _register_memory_log_parser(sub) -> None:
         "memory-log", help="记忆操作事实流：查什么时候写了/读了什么记忆")
     pm.add_argument("--limit", type=int, default=50,
                     help="最多显示多少条（默认 50；0=全部）")
-    pm.add_argument("--event", default="", choices=["", "write", "read"],
-                    help="只看写入 / 只看读取")
+    # choices 要覆盖 memory.log 的**全部**事件：只放 write/read 时，
+    # `--event lifecycle_archive` 会被 argparse 直接拒绝，而文档早就写了
+    # 这几个新事件（2026-12-08 审计发现文档与实现不一致）。
+    pm.add_argument("--event", default="",
+                    choices=["", "write", "read", "expire", "conflict_detected",
+                             "lifecycle_archive", "lifecycle_restore",
+                             "lifecycle_conflict_resolve"],
+                    help="只看某个事件（写 / 读 / 冲突检测 / 归档 / 恢复 / 冲突处置）")
     pm.add_argument("--path", default="",
                     choices=["", "mcp", "http", "distill", "cli", "unknown"],
                     help="只看某个来源路径")
@@ -1670,8 +1994,6 @@ def _register_snapshot_parser(sub) -> None:
     ps.add_argument("--snapshot-id", default="", help="restore 用：目标快照 id")
     ps.add_argument("--wiki-only", action="store_true", help="restore 时只回滚 wiki 产物")
     ps.add_argument("--db-only", action="store_true", help="restore 时只回滚索引库")
-    ps.add_argument("--force", action="store_true",
-                    help="restore 时跳过「索引库正被其它进程使用」的检查（会导致索引分叉，慎用）")
 
 
 if __name__ == "__main__":

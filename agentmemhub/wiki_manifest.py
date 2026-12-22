@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -73,6 +75,10 @@ def snapshot_inputs(conn: sqlite3.Connection) -> tuple[dict[int, str], dict[str,
 
     **已标记 `wiki_ignore_at` 的记忆被排除**（软删除 = "不进 wiki"）：它们仍然
     存在、仍然可召回，只是不参与编译，所以也不会出现在 align 的待更新列表里。
+    **已显式过期的（`expires_at` 已到）同理排除**（2026-12-13，TTL）——
+    与 `scripts.wiki_compile._wiki_ignore_clause` **必须同一个口径**：两处不一致
+    的话 align 会把「被编译侧忽略的记忆」判成待更新，或反过来漏报（软删那次事故
+    就是编译侧没读这两道条件）。
 
     列的存在性**每次现查**（一次 PRAGMA，毫秒级）：迁移在写入侧
     （`distill.ensure_distill_schema`）保证，而本函数只读、可能先于迁移运行 ——
@@ -81,6 +87,9 @@ def snapshot_inputs(conn: sqlite3.Connection) -> tuple[dict[int, str], dict[str,
     """
     cols = {r[1] for r in conn.execute("PRAGMA table_info(distilled_memories)")}
     ignore = " AND wiki_ignore_at IS NULL" if "wiki_ignore_at" in cols else ""
+    if "expires_at" in cols:
+        ignore += (" AND (expires_at IS NULL OR expires_at = 0"
+                   " OR expires_at > CAST(strftime('%s','now') AS INTEGER))")
     inputs: dict[int, str] = {}
     sessions: dict[str, list[int]] = {}
     for mid, content, src, cid in conn.execute(
@@ -144,9 +153,114 @@ def build_manifest(stage: str, db_path: Path | str,
     return m
 
 
+def snapshot_state(db_path: Path | str) -> tuple[dict[int, str], dict[str, list[int]]]:
+    """拿一份启动时的输入状态（供增量晋升；不把它当“最终库状态”）。"""
+    conn = sqlite3.connect("file:%s?mode=ro" % Path(db_path).as_posix(), uri=True)
+    try:
+        return snapshot_inputs(conn)
+    finally:
+        conn.close()
+
+
+def advance_manifest(base: dict[str, Any] | None, stage: str, *,
+                     before_inputs: dict[int, str],
+                     before_sessions: dict[str, list[int]],
+                     scope_sessions: set[str] | None = None,
+                     drop_ids: set[int] | None = None,
+                     extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """旧基线 + 本轮成功范围；绝不拿“收尾时的全库”盖住没编的东西。
+
+    ``before_*`` 是启动时拿到的一份一致输入状态。仅把 ``scope_sessions``
+    中这份状态里的输入晋升进基线：编译期间新写/改写的实时库内容不在其中，
+    下一轮 align 仍会看到 added/changed。未成功或未运行的会话保留旧条目，
+    其差异也继续可见。``scope_sessions=None`` 表示本轮覆盖全部会话。
+    """
+    base = base or {}
+    old_inputs: dict[int, str] = {}
+    for k, v in (base.get("inputs") or {}).items():
+        try:
+            old_inputs[int(k)] = v
+        except (TypeError, ValueError):
+            continue
+    old_sessions: dict[str, list[int]] = {
+        str(k): [int(x) for x in (v or [])]
+        for k, v in (base.get("sessions") or {}).items()}
+    drop = set(drop_ids or ())
+    scope = (set(before_sessions) | set(old_sessions)
+             if scope_sessions is None else set(scope_sessions))
+    # 同一个 mid 可能刚把 conversation_id 改到新会话（迁移脚本原位改库）。
+    # 若 scope 只含新会话，旧会话的陈旧条目也必须一起纳入清理，否则最终
+    # manifest 会把同一条记忆记在两个 session 下。
+    scoped_mids = {mid for ss in scope
+                   for mid in (before_sessions.get(ss) or [])}
+    scope |= {ss for ss, mids in old_sessions.items()
+              if any(mid in scoped_mids for mid in mids)}
+    inputs = dict(old_inputs)
+    sessions = {k: list(v) for k, v in old_sessions.items()}
+    for sess in scope:
+        before_ids = [int(x) for x in (before_sessions.get(sess) or [])]
+        # 进入本轮 scope 的旧条目全部先撤；失败项不重新加入（见 keep）。
+        for mid in list(sessions.get(sess) or []):
+            inputs.pop(mid, None)
+            if mid in drop:
+                sessions[sess].remove(mid)
+                if not sessions[sess]:
+                    sessions.pop(sess, None)
+        keep = [mid for mid in before_ids if mid not in drop]
+        for mid in keep:
+            if mid in before_inputs:
+                inputs[mid] = before_inputs[mid]
+        if keep:
+            sessions[sess] = keep
+        else:
+            sessions.pop(sess, None)
+    for mid in drop:
+        inputs.pop(mid, None)
+    # 收尾以最终 sessions 为准重建本 scope 的 inputs：同一个 mid 从旧会话
+    # 迁到新会话且两个会话都在本轮 scope 时，上面的逐会话 pop/add 受 set
+    # 迭代顺序影响（可能先写新值、后 pop 旧会话把它删掉）。先把 scope 内
+    # 已不存在的旧输入清掉，再按最终会话补回 before 值，结果与顺序无关。
+    scope_old_mids: set[int] = set()
+    for sess in scope:
+        scope_old_mids.update(old_sessions.get(sess) or [])
+    active_mids = {mid for mids in sessions.values() for mid in mids}
+    for mid in scope_old_mids - active_mids:
+        inputs.pop(mid, None)
+    for sess in scope:
+        for mid in sessions.get(sess) or []:
+            if mid in drop:
+                continue
+            if mid in before_inputs:
+                inputs[mid] = before_inputs[mid]
+    m: dict[str, Any] = {
+        "version": VERSION,
+        "stage": stage,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "n_inputs": len(inputs),
+        "inputs": {str(k): v for k, v in inputs.items()},
+        "sessions": sessions,
+    }
+    if extra:
+        m.update(extra)
+    return m
+
+
 def write_manifest(path: Path | str, manifest: dict[str, Any]) -> None:
-    Path(path).write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
-                          encoding="utf-8")
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def load_manifest(path: Path | str) -> dict[str, Any] | None:
@@ -225,10 +339,17 @@ def diff_manifest(manifest: dict[str, Any], db_path: Path | str) -> dict[str, An
 
     return {
         "added": _cap(added), "changed": _cap(changed), "removed": _cap(removed),
+        # 完整清单不能再被展示上限截断：待更新删除与增量编译都按它工作。
+        # 与 `dirty_sessions_all` 同因——用截断版会把第 201 条起永久漏掉。
+        "added_all": added, "changed_all": changed, "removed_all": removed,
         "removed_missing": _cap(missing), "removed_reclassified": _cap(reclassified),
         "added_total": len(added), "changed_total": len(changed),
         "removed_total": len(removed),
+        # `dirty_sessions` 截断到 200，**只适合展示**（HTTP/CLI 输出别吐几千条）。
+        # 完整清单另存 `dirty_sessions_all`：`wiki.update` 要按它逐个重编会话，
+        # 用截断版会漏掉第 201 个之后的所有脏会话（2026-12-08 审计发现）。
         "dirty_sessions": dict(sorted(dirty.items())[:_LIST_CAP]),
+        "dirty_sessions_all": dict(sorted(dirty.items())),
         "dirty_session_total": len(dirty),
         "current_inputs": len(cur_inputs),
     }

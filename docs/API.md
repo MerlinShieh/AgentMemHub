@@ -1,7 +1,7 @@
 # AgentMemHub 接口文档
 
-> 适用版本：**v2.1**（2026-09-18）
-> 交互式文档：服务运行时访问 **`/api/docs`**（Swagger UI）与 **`/openapi.json`**（OpenAPI 3 schema）。
+> 适用版本：**v4.0.0**（2026-12-22）
+> 交互式文档：服务运行时访问 **`/api/docs`**（Swagger UI）与 **`/api/openapi.json`**（OpenAPI 3 schema）。
 > 本文是**人工契约文档** —— 补充 Swagger 里看不到的：分组语义、长任务约定、错误语义、
 > 以及"哪些字段是 Skill / 面板强依赖的"。
 
@@ -53,7 +53,7 @@ GET  /api/admin/job  →  轮询进度
 | `GET` | `/api/facets` | 筛选项取值（来源/角色/时间范围）|
 | `GET` | `/api/folders` | 按文件夹统计各 Agent 会话数（`source` 可选）|
 | `GET` | `/api/conversations` | 会话列表（分页）|
-| `GET` | `/api/conversations/{source}/{cid}/events` | 某会话的事件流（`offset`/`limit`）|
+| `GET` | `/api/conversations/{source}/{cid}/events` | 某会话的事件流（`offset`/`limit`；可选 `turn`=轮次锚 → 响应 `turnOffset` 为该轮首条事件的偏移，没有则 `null`，深链定位用）|
 | `DELETE` | `/api/conversations/{source}/{cid}` | 删除会话（**级联**：会话+事件+FTS+索引投影，并写删除墓碑）|
 | `PATCH` | `/api/conversations/{source}/{cid}/title` | 改标题（置 `title_custom`，ingest 重写时保留）|
 
@@ -86,8 +86,10 @@ GET  /api/admin/job  →  轮询进度
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/memories` | 记忆报表（筛选 + 分页 + 溯源）|
+| `POST` | `/api/memories` | 网页直接写入一条记忆（`source=mcp` 与 MCP `memory_save` 同一条直写路径；`source=manual` 只写召回 units）|
 | `GET` | `/api/memories/{mid}` | 单条记忆详情（wiki 引用点开看来源用）|
-| `GET` | `/api/engine/search` | 语义检索（混合召回）|
+| `POST` | `/api/memories/{mid}/expire` | 取消/续期一条记忆的 TTL（面板「已过期」徽章上的动作）|
+| `GET` | `/api/engine/search` | 语义检索（混合召回；可按 `kind` / `origin` / `source` 作结果层筛选）|
 | `POST` | `/api/engine/feedback` | 👍/👎 反馈（状态式，可撤销）|
 | `POST` | `/api/engine/weight` | ⭐ 手动加权（锁定不衰减）|
 | `GET` | `/api/engine/traces` | 近期记忆轨迹 |
@@ -107,6 +109,8 @@ GET  /api/admin/job  →  轮询进度
 | `dedup_of` / `merged_into` | 相似去重链：`merged_into` 仅在 `status != new` 时有值 |
 | `unit_id` / `value` / `manual_value` / `fb_polarity` | 记忆引擎侧打分与反馈 |
 | `conversation_title` / `session_uid` / `has_conversation` | 回跳会话用；`has_conversation=false` 表示采集库已无该会话（**不要给出能点的回跳**）|
+| `source_session_id` | **真实来源会话**（`dsh:<会话 ID>` 这类），由 Agent 传入或服务端推断；改造前写入的历史记忆为 `null`（数据当初没记录，**不可回填**）。注意与上面 `conversation_id` 区分：后者是虚拟分桶（MCP 直写为 `direct-YYYY-MM-DD`）|
+| `expires_at` / `expired` | TTL：`expires_at` 是 epoch 秒，**`0` = 永不过期**（永远不返回 `null`）；`expired` 是服务端派生的布尔（不让前端各算一遍时区）。到期后该条**退出召回与 wiki 编译输入**，但账本一行不删、`status` 不变 |
 
 不存在返回 **404** `{"detail": "记忆 3711 不存在"}`。
 
@@ -121,8 +125,66 @@ GET  /api/admin/job  →  轮询进度
 | `q` | — | 关键字（内容/主题 LIKE）|
 | `conversationId` | — | 按会话 id（会话→记忆联动）|
 | `sessionUid` | — | 按全局会话 uid |
-| `sort` | `time` | `time\|value\|type\|confidence\|status\|source\|conversation` |
+| `sort` | `time` | `time\|value\|type\|confidence\|status\|source\|conversation`。`conversation` 按「来源会话」排：优先统一会话标题，无标题时退到 `source_session_id`，再退到 `conversation_id` |
 | `page` / `page_size` | 1 / 20 | 分页 |
+| `includeExpired` | `false` | 含已过期（TTL 到期）记忆。**默认不含** —— 报表默认口径与召回面一致；要找它们必须显式打开 |
+
+> `stats` 里除 `byType` / `byStatus` / `bySource` 还有 **`expired`**：当前筛选条件下的
+> 到期条数。它**不受** `includeExpired` 影响 —— 面板把它做成开关上的红色角标，
+> 否则不勾开关就永远不知道有东西到期了。
+>
+> 到期 = **退出召回面**（`units` 里的 `dst_*`/`mcp_*` 双投影由 `expire_units` 收割），
+> 所以「恢复」不会立刻改变召回结果：要等下次增量/`sync` 按 `_pending_projection`
+> 把投影补回来。`POST /api/memories/{mid}/expire` 的响应因此带 `needs_reproject`，
+> 面板必须如实提示（"待下次增量补回"），别让用户以为按钮没反应。
+>
+> **索引库没升级时（缺 `expires_at` 列）**：报表与详情把 TTL 字段降级成"永不过期"
+> （`0` / `false`），仍然 **200**；`POST …/expire` 返回 **503** 并提示"先跑一次增量或
+> `sync`"。理由：读连接是 `mode=ro`、建不了列，而 TTL 只是可选能力，不该把整个记忆报表
+> 打死（真实库实测踩过 `no such column: m.expires_at`，面板直接 500）。
+
+> 每条 item 均含 `source_session_id`（真实写入会话，可空）。面板**同一列**「来源会话」
+> 承载两种来源：有统一会话（蒸馏记忆）显示标题且可跳转，没有（MCP 直写）则显示
+> `dsh:<会话 ID>`。CLI `memory-log` 行尾的 `[会话 …]` 也取自它。
+> 它只做**溯源**，不参与分组与召回排序。
+
+> 响应除 `items` / `total` / `page` / `pageSize` / `stats` 还带 **`allTotal`**：**忽略筛选
+> 条件**的「全部活跃且未过期」条数。面板侧栏「记忆报表」徽章用它回填 —— 筛选/搜索后
+> 徽章不再被筛选后的 `total` 覆盖归零（2026-12-15 修）。
+
+**`GET /api/engine/search` 参数**
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `q` | 必填 | 检索词（≥1 字）|
+| `top` | 20 | 返回条数上限（1~50）|
+| `kind` | — | 层级筛选（逗号多选）：`page` 知识页 / `memory` 记忆 / `message` 会话消息 |
+| `origin` | — | 来源性质（逗号多选）：`native` 自有沉淀 / `external` 外部投喂；单值会透传给引擎缩小候选池 |
+| `source` | — | 来源筛选（逗号多选）：`zcode` 等采集源 / `mcp` / `memory` / `wiki` |
+
+`kind` / `origin` / `source` 是**结果层筛选**：引擎先按召回档出候选，再过滤并截到 `top`
+（不能先截再滤）。响应 `hits[]` 每条带 `kind` / `origin` / `wikiPath` / `tier` / `score` /
+`snippet` / `refId` / `source` / `conversationId` / `turnKey` / `title` / `atomic`；
+`matched` 是过滤后的命中总数（可大于 `hits.length`，后者受 `top` 限制）。
+面板「记忆报表 → 检索记忆」（`#/memories/search`）就是这组参数的界面。
+
+**`POST /api/memories` 请求体**
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `content` | 必填 | 正文（去空白后不能为空；服务端还会做内容校验与幂等去重）|
+| `source` | `manual` | `mcp` = 与 MCP `memory_save` 同一条直写路径（内部调 `mcp_server._save`，`_web=True`）：写召回 units + 蒸馏账本（`distilled_memories`）+ 投影/去重，`model` 记 `memory_save(web)`；`manual` = 只写召回 units（`source='memory'`，列表类型显示「手动」），不进蒸馏账本、不参与 wiki 编译 |
+| `importance` | `normal` | `high` / `normal` / `low` → 初始价值 0.8 / 0.6 / 0.4 |
+| `type` | `fact` | 仅 `source=mcp`：decision / fact / preference / lesson |
+| `topic` | `""` | 仅 `source=mcp`：主题（≤32 字）|
+| `tags` | `[]` | 标签（字符串数组）|
+| `ttl_days` | `0` | 仅 `source=mcp`：0=永不过期，>0 时 `expires_at = now + ttl_days 天` |
+
+200 响应：`{"ok": true, "source": "mcp", "message": "记忆已写入（id=mcp_…，imported=1）…"}` 或
+`{"ok": true, "source": "manual", "id": "mcp_…", "message": "已写入手动记忆（只进召回索引，不进蒸馏账本/wiki）"}`。
+400：内容为空 / `source` 非 `mcp|manual` / `importance` 非法；409：内容与已有记忆相同（幂等去重，未重复写入）；503：本次写入未生效且可稍后重试（`imported=0` 但不是重复，`detail` 保留原因，不显示为“内容已存在”）。
+两种方式都写 `logs/memory.log`（`audit_memory`，`path=http`，`actor=panel`）。
+`source=mcp` 的索引连接走 `rag_bridge.settings().index_db`（跟随 `config.data_dir`，不是默认 `database/`）。
 
 **`POST /api/engine/feedback` 参数**
 
@@ -147,7 +209,8 @@ GET  /api/admin/job  →  轮询进度
 
 | 方法 | 路径 | 参数 | 说明 |
 |---|---|---|---|
-| `POST` | `/api/admin/ingest` | `source`, `signature` | 采集入库（默认会话级增量）|
+| `GET` | `/api/admin/overview` | — | 记忆操作四页（提取/清洗/蒸馏/写入）的数据概览：`ingest`（各来源已入库/待提取/状态）、`clean`（系统注入事件数/涉及会话/分布）、`distill`（记忆数/来源分布/最近时间）、`push`（向量覆盖率/健康）|
+| `POST` | `/api/admin/ingest` | `source` 或 `sources`（逗号分隔多选）, `signature`, `full`（整源重扫）| 采集入库（默认会话级增量）|
 | `POST` | `/api/admin/push` | `source` | 向量化写入记忆索引 |
 | `POST` | `/api/admin/distill` | `source`, `limit`, `dryRun` | 记忆蒸馏（幂等，失败可重跑）|
 | `POST` | `/api/admin/score` | `limit`, `dryRun` | LLM 批量评分（**当前不生效**，入口已隐藏）|
@@ -155,6 +218,7 @@ GET  /api/admin/job  →  轮询进度
 | `POST` | `/api/admin/exclude` | JSON body | 批量排除会话 |
 | `POST` | `/api/admin/rebuild` | `mode`（`repair`/`rebuild`）| 补/重建向量 |
 | `GET` | `/api/admin/job` | — | 查当前任务状态 |
+| `POST` | `/api/admin/job/cancel` | `job_id`（空=当前任务）| 请求取消当前长任务（协作式：只置旗标，阶段边界收工；无任务 409）|
 
 ### 3.6 LLM Wiki（v2.1 新增）
 
@@ -166,17 +230,26 @@ GET  /api/admin/job  →  轮询进度
 | `POST` | `/api/wiki/update` | **增量更新**（长任务）：脏会话重编 L1 + 受影响域重编 L2 |
 | `GET` | `/api/wiki/triggers` | 触发器配置与状态（规则、今日已触发档位、上次更新时间、产出目录）|
 | `PUT` | `/api/wiki/triggers` | 编辑触发规则（运行时 overrides，**不改 yaml**）|
-| `POST` | `/api/wiki/trigger/run` | 手动执行一次检测（`force=` 绕过规则强制更新）|
+| `POST` | `/api/wiki/trigger/run` | 手动执行一次检测（`force=` 绕过规则）；需要更新时提交**后台 job** 并返回 `{job}`，不再同步等待 |
+| `POST` | `/api/wiki/trigger/stop` | **请求停止正在进行的 wiki 更新**：写跨进程旗标 `logs/wiki_update.stop`，下个阶段边界收工（不硬杀线程）；没有在跑 → 409。成功响应 `{"ok": true, "reason": "…"}`。自动触发不在 `web.tasks` 单槽里，`/api/admin/job/cancel` 管不到，用本接口 |
 | `GET` | `/api/wiki/pending` | **待更新记忆明细**（`out` 可省=用配置；`limit` 0=全部）—— 带来源/类型/时间/正文摘要 |
-| `POST` | `/api/wiki/pending/drop` | **删除待更新记忆**：body `{ids, mode, confirm, out}`；`soft`=不进 wiki，`hard`=真删（需 `confirm`）|
+| `POST` | `/api/wiki/pending/drop` | **删除待更新记忆**：body `{ids, mode, confirm, out}`；`soft`=不进 wiki（changed 也可，会触发重编），`hard`=真删（需 `confirm`，只接受纯 `added` 批次；含 changed 整批拒绝）|
 | `GET` | `/api/wiki/pending/ignored` | 已软删除（不进 wiki）的记忆 —— 供取消忽略 |
 | `POST` | `/api/wiki/pending/restore` | **取消软删除**：body `{ids, out}` |
 | `GET` | `/api/wiki/pages` | **知识库页面清单**（面板「wiki知识库」页）：`origin`（native/external）、`domain`、`q`、`page`/`page_size` —— **以磁盘为准**，不查投影表 |
 | `GET` | `/api/wiki/page` | **读一页正文**：`path` 必须在页面根内（越界 400）；返回 frontmatter + markdown + **渲染后的 HTML** |
 
+**wiki 端点的路径守卫（2026-12-17）**：`out` / `l1` / `l2` / `src` 一律经
+`_wiki_out_guard_any` —— 必须落在配置的 `wiki.out_l1` / `wiki.out_l2` 任一之下，越界 400；
+`align` 的 `db` 另经 `_wiki_db_guard`，只允许落在 `data_dir` 或 index_db 父目录之下。
+`/api/wiki/failures`、`/api/wiki/retry`、`/api/wiki/align` 此前漏了 guard，现在与
+`/api/wiki/update` 同口径（拒绝时写 `logs/web.log` 的 warn）。
+`wiki.update()` 的 linkfix 抛异常不再向上抛：结果里 `linkfix.error` 有值、`hints[]` 有提示，
+L2 基线仍照常刷新（`logs/wiki.log` 记 `linkfix_error`）。
+
 **知识库浏览（`/api/wiki/pages`、`/api/wiki/page`）**
 
-面板第三个标签页「wiki知识库」的数据源（2026-10-18 新增）。两个决定：
+面板「知识库 → 浏览」页的数据源（2026-10-18 新增；原「wiki知识库」标签页）。两个决定：
 
 - **以磁盘为准，不查投影表**：投影（`wiki --action index-pages`）是运维动作、会滞后 ——
   实测磁盘 424 页 / 投影 399 行。面板要看的是**知识库本身**，不该随"跑没跑过投影"起落；
@@ -283,7 +356,7 @@ GET  /api/admin/job  →  轮询进度
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `memory_search` | `query`（必填）、`topK`、`origin`、`note` | 语义检索历史记忆（六路通道融合，见 `data-architecture.md` §4） |
-| `memory_save` | `content`（必填）、`importance`、`tags`、`note` | 写入一条记忆 |
+| `memory_save` | `content`（必填）、`importance`、`tags`、`type`、`topic`、`supersedes`、`source_session_id`、`source_project`、`ttl_days`、`note` | 写入一条记忆；`supersedes` 可声明"本条取代旧条"，`ttl_days` 可声明"到期退出" |
 | `memory_recent` | `limit`、`note` | 最近记忆时间线 |
 | `memory_stats` | `note` | 引擎在线状态与记忆总量 |
 | `memory_score` | `trace_id`、`polarity`、`note` | 给记忆打极性分（**仅用户明确说重要时才用**）|
@@ -298,6 +371,58 @@ GET  /api/admin/job  →  轮询进度
 - **调用审计由服务端在唯一分发点自动写**，不依赖 Agent 手动记（feed 工具同样被覆盖）
 - `importance` 档位：`high` 0.8 / `normal` 0.6 / `low` 0.4（不传即 `normal`）
 - **写后不立即评分** —— 价值分由真实使用演化
+- `source_session_id`（2026-11-12 新增，**可选**）：记「这条记忆从哪个会话写出来的」，
+  **只做溯源**，不参与分组与召回排序。值形如 `dsh:session-<uuid>`（裸 ID 会自动补
+  `dsh:` 前缀，带 `claude:` / `cursor:` 等前缀的原样保留）。
+  **不传时服务端自动推断**（扫 `~/.dsh/sessions/*/` 取窗口内最近活动会话，
+  主会话优先于子代理）；推断不出就留空 —— 留空是正常结果，不影响写入与检索。
+  ⚠️ **不要让 Agent 为了填它专门多跑一次 shell**：DSH 单次 shell 调用固定约 3.3 秒
+  （空命令实测 3.5s），而 `memory_save` 本身中位才 5.9 秒，为溯源多花一半时间是亏的。
+  落库位置：`distilled_memories.source_session_id`（**独立列**，与按日分桶的
+  `conversation_id` 并存 —— 后者只为切小 wiki L1 脏单位，不能拿真实会话顶掉它）。
+  填充率与来源（`param` / `inferred` / `none`）记在 `logs/memory.log` 的
+  `source_session_origin` 字段。
+- `source_project`（2026-11-14 新增，**可选**）：**项目标识，决定记忆归入哪个桶**
+  （= `distilled_memories.conversation_id` = wiki L1 的编译单位）。三种给法：
+  工作目录路径（服务端按 DSH `projectKey()` 编码）、现成编码（`--D-…--`）、
+  逻辑名（如 `dsh-dev`）。
+  **不传时按三级兜底**：
+  ① **活动推断**——读会话日志统计路径频次，找含 `.git` / `pyproject.toml` /
+     `package.json` 等标记的**项目根**（实测 0.25s、60s 缓存；证据不足 3 次就跳过，
+     **不猜**）。这层解决"DSH 会话 header 只记工作区根、而用户实际在子项目里干活"；
+  ② 回退当前会话的**工作区**编码；
+  ③ 仍判不出则回退按自然日分桶。
+  同项目的记忆进同一个桶，wiki 才能在 L1 层把同主题的多次结论合并——
+  实测按日分桶时 254 条 MCP 记忆里 159 条被判 `similar` 却因分散在 N 个日桶无法合并。
+  编码到显示名的映射配在 `distillation.project.names`（面板「来源会话」列用它）。
+  来源（`param` / `activity` / `workspace` / `none`）记在 `source_project_origin` 字段。
+- `topic` / `supersedes`（2026-12-13 新增，**均可选**）：
+  `topic` 是"这条记忆属于哪个主题"，服务端按 **32 字**截断后落
+  `distilled_memories.topic`（LLM 蒸馏那条路限 12 字，但 Agent 直写常带项目名前缀，
+  硬卡 12 会把「AgentMemHub 项目分桶」截成半句）。
+  `supersedes` 是**被本条取代**的旧记忆数字 id（`distilled_memories.id`）：
+  新记忆落地后服务端把「新取代旧」落成 `agent_declared` 冲突（`rule_hit=supersedes`），
+  → 旧方**双层退场**（召回层 `manual_value=0` + wiki 层 `wiki_ignore_at`）。
+  **拿不准是哪条就别传** —— 传错会归档一条无关记忆。
+  声明式取代的各类结果（`取代未生效：…` / `取代待人工处理：…` /
+  `被取代的记忆 #… 此前已归档…` / `取代未执行：…` / `取代处理失败：…`）都会
+  **写在返回正文**里，取代这一步本身不抛异常让写入失败；旧方被手动加权
+  （`manual_value≠0`）时不归档，留给人判断；已经处置过的冲突按原状态说明，
+  不会把“早已归档”误报成仍在等待人工处理。
+  若本条内容已存在（重复提交）但同时声明 `supersedes`，旧方仍按声明归档；此时按既有幂等
+  语义返回 `imported=0` 错误，并**把取代结果（如已归档 / 待人工处理）附在错误正文里**，
+  不会执行了归档却不告知调用方。
+
+- `ttl_days`（2026-12-13 新增，**可选**）：**显式过期天数**，落
+  `distilled_memories.expires_at`（`created_at + ttl_days*86400`）。
+  **到期不删数据**——行永远在、`status` 不变，只是退出召回与 wiki 编译输入
+  （设计见 [`memory-lifecycle.md` §15](memory-lifecycle.md)）。
+  缺省或 `0` = 永不过期（与改造前完全一致）；上限 `3650` 天，
+  越界或非整数**直接报错**而不是静默降级（"配了 7 天变永久"没人会发现）。
+  **只有短期结论才传**（本次会话的临时判断、一次性的环境噪声）—— 技术沉淀 /
+  架构决策这类该长期留存的不传。
+  注意 `0`（数字）与 `"0"`（字符串）都视为永久：服务端**先转换再判零值**，
+  否则 `expires_at == created_at` 会**立刻过期**。
 
 **feed 三个工具的三条约定**：
 
@@ -335,17 +460,46 @@ python -m agentmemhub wiki --action failures --out DIR          # 查 wiki 失�
 python -m agentmemhub wiki --action retry --out DIR --stage l2   # 定向补跑
 python scripts/health_check.py                                   # 记忆库一致性巡检
 python -m agentmemhub memory-log                                # 记忆操作事实流（写了/读了什么）
-  [--event write|read] [--path mcp|http|distill|cli] [--grep 关键词] [--limit N] [--json]
+  [--event write|read|expire|conflict_detected|lifecycle_archive|lifecycle_restore|lifecycle_conflict_resolve]
+  [--path mcp|http|distill|cli|unknown] [--grep 关键词] [--limit N] [--json]
 python -m agentmemhub llm-config [--json]                       # 各 LLM 使用点**最终生效**的配置
                                                                 # （标出每项是继承还是覆盖）
+python -m agentmemhub stale [--days 90] [--limit 200] [--json]  # 低价值记忆报表：N 天零召回命中的
+                                                                # 记忆清单（清理候选，**只报告不删除**）
+                                                                # 已归档/已加权的不列出；每条带 tier
+python -m agentmemhub conflicts [--from-wiki] [--scan] [--list] [--reset] [--json]  # 记忆冲突
+python -m agentmemhub conflicts --from-wiki            # 首选：解析 L2 页面的 ⚠️ 标注（语义级）
+python -m agentmemhub conflicts --resolve 12 --action superseded [--reason 说明]  # 处置
 ```
+
+> **`stale` 的口径**：记忆 = `role='distilled'`（蒸馏投影）或 `source='memory'`
+> （Agent 直写），与评分枚举一致；消息层不参与。"命中"= 检索**最终返回**
+> （准入 + 多样性 + 精判之后），不是候选池。
+> **用户已表过态的一律不列出**（2026-11-19 修）：`manual_value = 0` 是已归档、
+> 非 0 是 ⭐ 加权 —— 它们不是"待复核"，再列出来会让人重复确认（实测曾混入 6 条）。
+> 每条带 `tier`：`conflict_old`（有 `status='open'` 的冲突，排最前）/
+> `never_hit`（其余）。**只有这两层**，因为同源记忆价值分完全相同
+> （实测 1070 条全是 0.3），没有更多可计算区分度。
+> ⚠️ 命中统计（`recall_hits.db`，与索引库同目录的**独立库**）自 2026-11-07
+> 才开始积累 —— 此前没有任何命中数据，老记忆一律视为"从未命中"，
+> 上线首日报表≈全部老记忆，属预期；跑一段时间后才有区分度。
+>
+> **`conflicts` 的口径**：**两条识别路径，语义优先**——
+> ① `--from-wiki`（首选）：解析 L2 跨会话聚合时 LLM 已写好的
+> `> ⚠️ 矛盾：` / `> ⚠️ 取代关系：` 引用块，把判断沉淀成结构化数据
+> （零提示词改动；实测 1361 页 → 187 条标注 → 102 条可落表 → 57 条独立冲突对，
+> 抽样 8~9 成是真取代）；
+> ② `--scan`（兜底）：规则层，只可靠识别「同系列模型换代」与「唯一端口冲突」，
+> 覆盖从未进 wiki 的记忆（真实库实测只有 4 对）。
+> `index.md`/摘要里的"矛盾"是叙述用词不是标注，解析只认引用块行首。
+> 详见 [memory-lifecycle.md](memory-lifecycle.md) §11.3–§11.4。
 
 ---
 
 ## 六、接口使用现状（面板未调用的接口）
 
-**2026-10-27 实测**：后端 **66 个 HTTP 路由**，面板前端调用了 **55 个**，
-**11 个未接**；其中 **44 个能核对到 HTTP 方法一致**（脚本会抓路径附近的
+**2026-12-18 实测**：后端 **79 个 HTTP 路由**，面板前端调用了 **65 个**，
+**14 个未接**；其中 **54 个能核对到 HTTP 方法一致**（脚本会抓路径附近的
 `method: 'X'`，抓不到就标「方法未核」而不是算作已验证）。复跑一条命令即可对账：
 
 ```powershell
@@ -358,8 +512,8 @@ python scripts/audit_frontend_api.py        # 或 --used 连已用的一起列 /
 | **外部投喂** | ✅ **全部接上** | 投喂视图：清单 / 详情 / 四形态投喂 / 上传 / 扫描批量 / 重转 / 撤下 / 删除 / 体检 / 格式白名单，2026-10-22 |
 | **快照** | ✅ **全部接上** | 运维页「快照与回滚」卡：列表 / 立即快照 / 分范围回滚（执行前自动存保护快照），2026-10-23 |
 | 会话 + 记忆排除 | 部分未接 | 记忆排除 UI 已下线（整会话 / 部分轮次 + `exclusions/summary`）；面板改标题等仍在用 |
-| **记忆** | ✅ **全部接上** | 报表 + 单条详情（wiki 溯源浮层）+ 时间线明细（`/api/engine/traces`），2026-10-23 |
-| **配置** | ✅ **已接（只读）** | 设置页：按模块分组、带原注释、标出环境变量覆盖；**无写接口**（见 §3.8）|
+| **记忆** | ✅ **全部接上** | 报表 + 单条详情（wiki 溯源浮层）+ 时间线（改走 `GET /api/memories?status=all&sort=time`，不再调 `/api/engine/traces`），2026-10-23 |
+| **配置** | ✅ **已接（可编辑）** | 设置页：按模块分组、带原注释、标出环境变量覆盖；支持 `GET /api/config/schema` 与 `PUT /api/config` 行内编辑（见 §3.8）|
 | 运维 | 部分未接 | `admin/score`（入口已隐藏）/ `admin/exclude` / `admin/rebuild` |
 | 引导与统计 | 部分未接 | 面板走 `/api/bootstrap`（**已含统计**），`stats`/`facets`/`folders` 供外部调用 |
 
@@ -415,9 +569,10 @@ python scripts/audit_frontend_api.py        # 或 --used 连已用的一起列 /
 | `POST /api/wiki/update` | 增量更新 wiki | ✅ 运维·增量更新 |
 | `GET /api/wiki/batch/status`、`run`、`cancel`、`resubmit`、`checks` | 离线批处理（Batch API，官方价 5 折）的推进与预检 | ✅ 运维·离线批处理 |
 | `GET /api/snapshots`、`POST /api/snapshots/create`、`POST /api/snapshots/restore` | 快照与回滚（列表 / 立即快照 / 分范围回滚） | ✅ 运维·快照与回滚 |
-| `GET /api/engine/traces` | 记忆**时间线明细**（原始逐条轨迹，含 user/agent 摘要与分值）。面板「记忆报表」头部的**时间线**弹层用它：按天分组、滚动加载 | ✅ 记忆·时间线（2026-10-23）|
+| `GET /api/engine/traces` | 近期记忆轨迹（保留给外部调用）。**面板当前未调用**：记忆报表的「时间线」弹层改用 `GET /api/memories?status=all&sort=time` 按天展示 | ⬜ 未接 |
 | `GET /api/memories/{mid}` | **单条记忆详情**。wiki 页里 `[m3711]` 点击后的速览浮层用它（含去重链与回跳会话所需的 `has_conversation`）| ✅ wiki 溯源（本轮新增）|
-| `GET /api/config` | **配置只读视图**：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检。故意不提供写接口 | ✅ 设置页（本轮新增）|
+| `GET /api/config` | **配置视图**：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检，并附 `schema`（可编辑键表）| ✅ 设置页（本轮新增）|
+| `GET /api/config/schema`、`PUT /api/config` | **可编辑配置**（2026-12-13）：只读键表 / 写回一个键。写回是**文本级定点替换**，只动该行值段，注释与键顺序不变；三层校验（白名单 → 类型范围 → 落盘前读回自检）+ `.bak` + 原子写 | ✅ 设置页（2026-12-13 新增）|
 
 ---
 
@@ -530,11 +685,13 @@ PUT /api/feed/formats  {}
 **先扫描再投喂**（用户强调"先筛选再落库"）：`POST /api/feed/scan` 是**只读**的，
 返回"可投喂 N / 被格式挡掉 M + 按后缀分布 + 被挡原因"，人确认后再开 `batch`。
 
-### 3.8 配置（只读）
+### 3.8 配置（可编辑，2026-12-13 起）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `GET` | `/api/config` | 配置只读视图：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检 |
+| `GET` | `/api/config` | 配置视图：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检，并附 `schema` |
+| `GET` | `/api/config/schema` | **可编辑键表**：`{ok, file, keys, editable, readonly, live_reload}` |
+| `PUT` | `/api/config` | **写回一个键**：body `{path, value}` |
 
 | 返回字段 | 说明 |
 |---|---|
@@ -544,6 +701,33 @@ PUT /api/feed/formats  {}
 | `env_overrides[]` | 正在生效的环境变量覆盖：`{path, env, value, active}` |
 | `config_env` | 说明本次实际读的是哪个文件（含"未设置"时的默认值）|
 | `drift` | 与 `agentmemhub.yaml.example` 的键集对比，见下 |
+| `schema` | `{path: {type, enum?, min?, max?, readonly, restart_required, desc}}`，未登记的键不在表里（等价只读）|
+
+**`PUT /api/config` 的契约**
+
+- 请求：`{"path": "web.port", "value": 18087}`（`value` 可为字符串，服务端按 `type` 规范化）。
+- 成功 `200`：`{ok, changed, path, old_raw, new_raw, restart_required, config_env[], file, backup}`；
+  `changed=false` 表示值本来就一样，**文件没被动过**。
+- 拒绝 `400`，`detail` 是一句人话（不是 traceback）：键未登记 / 键只读 /
+  类型不符 / 超出 `min`~`max` / 不在 `enum` 内 / **值含换行**（换行等于往 yaml 插新键）。
+  校验不过**不落盘**，原文件零改动。
+- **HTTP 边界（2026-12-17 加固）**：`_same_site_guard` 对**所有方法**先校验 `Host`
+  必须是回环名（`localhost` / `127.0.0.0/8` / `::1`），否则 403 —— 防的是 DNS rebinding
+  （只验 Origin 时，攻击者域名的 Origin 与 Host 自洽）；非只读方法再校验
+  `Origin` / `Sec-Fetch-Site`，跨站 403。`curl` / CLI 不带这些头时照常放行（非浏览器没有 CSRF 面）。
+  被拒请求写 `logs/web.log` 的 warn 记录。
+- **写回是文本级定点替换**：只换该行"值那一段"，注释、键顺序、缩进、行尾对齐、
+  换行风格（CRLF/LF）全部原样保留；写前备份成 `<配置文件>.bak`（跟着
+  `AGENTMEMHUB_CONFIG` 走，不固定是 `agentmemhub.yaml.bak`），原子替换。
+- **每次写回都留痕（2026-12-14）**：成功 / 值没变 / 被拒 / 写盘失败四种结局都写一条
+  `config_change` 家族审计（`logs/web.log`，CLI 路径进 `logs/cli.log`），密钥类键的
+  旧值打码成 `***`。字段表见 [`docs/logging.md`](logging.md) §5.8。
+- **生效范围**：面板进程立即生效（写完 `config.reset()`）；MCP 服务端 / wiki 批次 /
+  离线批处理要重启。响应里的 `restart_required` 就是给 UI 提示用的。
+- `config_env` 列出该键关联的环境变量：**被环境变量压着时，改文件也不会生效**。
+
+实现细节与实测记录见 [`docs/config-editable.md`](config-editable.md)，
+模块视角见 [`docs/modules/config.md` §8.3](modules/config.md)。
 
 `drift` 结构：`{example_exists, local_exists, missing[], obsolete[], changed[], counts}`。
 
@@ -558,12 +742,62 @@ PUT /api/feed/formats  {}
 yaml 是手写维护的；整篇覆盖会连注释一起丢，逐段手工对照又容易漏，**漏掉的键还不报错**
 （安静地取默认值）。这份对比把"手工对照"降级成"按清单确认"，一个字都不写用户的文件。
 比较前会归一引号与 `~`/`null`，避免把 `8080` 与 `"8080"` 报成差异把真问题淹掉。
-面板侧对这些值统一脱敏（键名含 `api_key`/`token`/`secret`/`password` 时显示 `***`）。
+**2026-12-17 起在服务端就脱敏**：`GET /api/config` 的 `_redact_config_view()` 把
+`entries[].value_raw`、`drift.missing/obsolete[].value_raw`、`drift.changed[].local_raw/example_raw`、
+`env_overrides[].value` 中敏感路径（按词边界匹配 `api_key` / `token` / `secret` / `password` / `passwd` / `access_key`）
+的非空值换成 `***` 并置 `masked=true`。只在前端遮罩不够 —— 响应体里仍是明文，开发者工具 / 抓包都看得到。
+**不会误伤 `maxTokens` / `max_tokens` 这类计数键**（2026-12-18 修：原来的子串匹配会把 `maxTokens: 512`
+也打成 `***`）。
 
-**只读是刻意的**：`PUT /api/config` **不存在**，也没有任何代码路径会把配置写回
-`agentmemhub.yaml`，所以中文注释不可能被程序冲掉。要加写入口必须先有"文本级定点替换"
-（按 `entries[].line` 改值、注释原样保留），理由与拆分 `config/` 目录的成本对比见
-[modules/config.md §8](modules/config.md)。
+**原判"只读"已推翻（2026-12-13）**：`PUT /api/config` 现已存在，正是按当初写下的
+"文本级定点替换"实现的 —— 只改 `entries[].line` 那一行的值段，注释与键顺序原样保留。
+当初"写回必然丢注释"的推论**错在把 `yaml.safe_dump` 的整篇重排当成了"写"本身**。
+**仍然不拆 `config/` 目录**（拆目录解决"多来源合并"，而本项目已有四种继承形态，
+再叠文件级合并会让"这个键到底哪来的"失控），理由见
+[modules/config.md §8.2](modules/config.md)。仍未做的是**结构化值**（列表/字典/null）
+的可编辑 —— 单行改不动多行结构，强行支持就得重排版面。
+
+---
+
+### 3.9 记忆生命周期（`/api/lifecycle/*`，M3.2）
+
+把「哪些记忆该复核」从 CLI 报表变成面板能操作的接口。**归档与恢复不复用
+`/api/engine/weight`** —— 那个只写 `unit_values`（退召回层），**退不掉 wiki
+编译层**，正是 [`memory-lifecycle.md`](memory-lifecycle.md) §11.5 踩过的
+"归档了但 wiki 还在教旧结论"。这里统一经 `agentmemhub/lifecycle.py`，
+与 CLI 共用同一份实现，避免两处口径漂移。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| `GET` | `/api/lifecycle/summary?days=90` | 概览：候选数 / 已归档 / 锁定 / 冲突分状态 |
+| `GET` | `/api/lifecycle/stale?days=90&limit=200` | 候选清单（**已排除归档与锁定**，每条带 `tier`）|
+| `POST` | `/api/lifecycle/archive` | body `{"ids":[...], "reason":""}` → 归档，**双层退场 + 双投影** |
+| `POST` | `/api/lifecycle/restore` | body `{"ids":[...]}` → 恢复（清 `manual_value` 与 `wiki_ignore_at`）|
+| `GET` | `/api/lifecycle/archived?limit=200` | 已归档条目（面板「恢复」抽屉的数据源；双投影已去重）|
+| `GET` | `/api/lifecycle/conflicts?status=open&limit=50` | 冲突队列（带两侧正文摘要与规则证据）|
+| `POST` | `/api/lifecycle/conflicts/{id}/resolve` | body `{"action":"superseded\|kept_both\|dismissed","reason":""}` |
+
+**响应契约**：归档/恢复返回三段式
+`{"ok": bool, "changed": [...], "skipped": [...], "errors": [...]}`
+—— **部分失败必须能看见**，不能只回 `ok: true`。
+
+**错误语义**：`ids` 不是数组 → 400；单次超过 `MAX_BATCH = 100` → 400
+（防一手"误点全选"）；冲突不存在 → 404；`action` 非法 → 400；
+索引库不可读 → 503。
+
+**副作用**：归档/恢复会改变 wiki 基线（align 判成 `removed` / `added`），
+**下次增量会重编受影响页面**；接口**不自动触发**重编 —— 那笔花费由用户决定时机。
+
+**CSRF**：与其他写接口一样受 `_same_site_guard` 保护（非只读方法校验
+`Origin` / `Sec-Fetch-Site`）。
+
+**`tier` 只有两层**：`conflict_old`（有 `status='open'` 的冲突，排最前）/
+`never_hit`（其余）。实测同源记忆价值分完全相同（1070 条全是 0.3），
+没有更多可计算区分度 —— 详见 [`memory-lifecycle.md`](memory-lifecycle.md) §12.3。
+
+> ✅ **已接入前端**（M3.3，记忆报表页「生命周期」卡片）：候选列表（含 tier 徽章与
+> 单条/批量归档）、冲突队列（两侧对照 + 三个处置按钮）、已归档抽屉（可恢复），
+> 处置动作一律二次确认。
 
 ---
 

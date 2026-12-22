@@ -40,7 +40,7 @@ _SYSTEM_INJECT_RE = re.compile(
     # 现在只认它们作为**行首的标签/键**出现（允许前面有空白、引号、列表符）。
     r"|^[\s\-\*\"'\[(]*(?:environment|runtime|file|approval)[\._ ](?:context|policy)\b"
     r"|^<(?:environment|runtime)_context\b",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 

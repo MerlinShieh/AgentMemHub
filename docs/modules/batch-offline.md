@@ -152,10 +152,10 @@ L2 有三个阶段，它们在"离线是否划算"上形状完全不同：
 域会被实时路径重新编译一遍（结果一致，但白花一次实时的钱）；队列空时实时行为
 **一如既往**。
 
-**当前自动触发为什么是关的**：`logs/wiki_trigger_state.json` 的
-`overrides.enabled = false`（2026-09-29 为冻结库所设；优先级高于 yaml，改完无需重启）。
-核对：`uv run python -m agentmemhub wiki --action triggers`。⚠️ 它只关**实时**那条自动
-链，**不影响上面的收割**。
+**实时开关以生效状态为准**：`logs/wiki_trigger_state.json` 的 `overrides.enabled` 与
+`wiki.enabled` 共同决定（优先级高于 yaml，改完无需重启；当前值用
+`uv run python -m agentmemhub wiki --action triggers` 看）。历史：2026-09-29 曾为冻结库
+把它设为 false，**2026-10-07 已重新打开**。⚠️ 它只关**实时**那条自动链，**不影响上面的收割**。
 
 **手动运维的完整节奏**（每一步都是幂等的，重复跑不会重复付费）：
 
@@ -354,4 +354,6 @@ uv run python scripts/check_config_keys.py     # llm_batch.* 六个键都要有�
     （当前坏 JSON 会退化成 fail-open 拼接 —— 不丢内容但质量差；`load_batch_results`
     已保留 `content` 原文备用）
 - **M3**：CLI `batch-status` / `batch-submit` / `batch-import` / `batch-cancel`
-- **M6**：回读冒烟任务 `batch_04cc53ea36324c8598abbffa`，验证真实执行与结果形状
+- **M6**：✅ **已完成（2026-10-04）** —— 真凭据四轮实测、假 uploader e2e 固化
+  （`tests/test_offline_e2e.py`）、`repair_model` 兜底接线；详见
+  [`batch-offline-plan.md`](../batch-offline-plan.md) §17.5

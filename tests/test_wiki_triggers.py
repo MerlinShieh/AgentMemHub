@@ -31,6 +31,7 @@ def _tmp_state(tmp_path, monkeypatch):
     f = tmp_path / "trigger_state.json"
     monkeypatch.setattr(wiki_triggers, "state_path", lambda: f)
     monkeypatch.setattr(wiki_triggers, "lock_path", lambda: tmp_path / "update.lock")
+    monkeypatch.setattr(wiki_triggers, "stop_path", lambda: tmp_path / "update.stop")
     # **离线触发器在测试里一律关掉**：它是 yaml 里可开的开关，而测试不该依赖用户
     # 的配置 —— 否则用户一打开离线，这些断言"纯实时路径"的用例就会跑到离线段上
     # （2026-10-03 实测：打开 `wiki.batch.enabled` 后本文件 5 个用例失败）。
@@ -217,6 +218,38 @@ def test_手动force_绕过规则直接更新(_tmp_state, tmp_path, monkeypatch)
     assert r["reasons"] == ["手动强制"]
 
 
+def test_自动触发传should_stop并响应跨进程停止旗标(_tmp_state, tmp_path, monkeypatch):
+    """自动触发（写入钩子）也必须可取消：传 should_stop，旗标在 update 内可见。"""
+    db, l1, l2, calls = _mk_trigger_env(tmp_path, monkeypatch)
+    seen = {}
+
+    def fake_update(**kw):
+        calls.append(kw)
+        ss = kw.get("should_stop")
+        seen["callable"] = callable(ss)
+        seen["before"] = ss() if callable(ss) else None
+        seen["req"] = wiki_triggers.request_stop()
+        seen["after"] = ss() if callable(ss) else None
+        return {"updated": False, "aborted": "已请求取消（在阶段边界收工）"}
+
+    monkeypatch.setattr(wiki, "update", fake_update)
+    r = wiki_triggers.on_memories_written()
+
+    assert calls and seen["callable"] is True
+    assert seen["before"] is False and seen["after"] is True
+    assert seen["req"]["ok"] is True
+    assert r["should_run"] is True and r["fired"] is False
+    assert not r["update"]["updated"]
+    st = json.loads(_tmp_state.read_text(encoding="utf-8"))
+    assert "first_write_date" not in st, "中止不算成功，不能消耗触发额度"
+
+
+def test_不在更新中时请求停止被拒(_tmp_state, tmp_path, monkeypatch):
+    _mk_trigger_env(tmp_path, monkeypatch)
+    r = wiki_triggers.request_stop()
+    assert r["ok"] is False and "没有正在进行" in r["reason"]
+
+
 # ---------------------------------------------------------------------------
 # 判定留痕（logs/wiki.log 的 trigger_check 事件）
 # ---------------------------------------------------------------------------
@@ -299,14 +332,18 @@ def test_单飞行_同进程内不重复取得(_tmp_state, tmp_path, monkeypatch
         assert c is True                      # 释放后可再取
 
 
-def test_单飞行_锁文件打不开时退化为不锁(_tmp_state, tmp_path, monkeypatch):
-    """锁文件异常不能炸掉调用方的写入流程，也不能让 wiki 更新整体失效。"""
+def test_单飞行_锁文件打不开时保守跳过(_tmp_state, tmp_path, monkeypatch):
+    """锁文件异常不能炸掉调用方的写入流程；**拿不到就跳过**，不能退化为不锁。
+
+    此前这里 return True（打不开等于拿到锁），磁盘/权限异常时两个进程会同时写
+    同一批产物。防护锁的失败方向必须保守：宁可不更新，也不能并发写。
+    """
     monkeypatch.setattr(wiki_triggers, "lock_path",
                         lambda: tmp_path / "不存在的目录" / "x" / "u.lock")
     monkeypatch.setattr(wiki_triggers.Path, "mkdir",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("磁盘只读")))
     with wiki_triggers._file_lock() as got:
-        assert got is True
+        assert got is False
 
 
 def test_单飞行_其它进程持锁时取不到(_tmp_state, tmp_path, monkeypatch):
@@ -338,9 +375,16 @@ def test_单飞行_其它进程持锁时取不到(_tmp_state, tmp_path, monkeypa
     finally:
         proc.kill()
         proc.wait(timeout=10)
-    # 子进程退出后锁由内核释放
-    with wiki_triggers._file_lock() as got:
-        assert got is True
+    # 子进程退出后锁由内核释放（Windows 上进程句柄回收到字节锁真正可用
+    # 可能有几十毫秒异步延迟，轮询确认释放，而不是要求下一次调用瞬时成功）。
+    import time
+    got = False
+    for _ in range(20):
+        with wiki_triggers._file_lock() as got:
+            if got:
+                break
+        time.sleep(0.05)
+    assert got is True
 
 
 def test_configured_总开关关闭则视为未配置(monkeypatch):

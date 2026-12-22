@@ -1773,6 +1773,9 @@ def load_jobs(out: Path) -> list["BatchJob"]:
 def run(args) -> None:
     src = Path(args.src)
     out = Path(args.out)
+    # 沙箱模式下拒绝写真实 `exports/`（与 L1 同一道熔断：2026-09-26 事故同源）。
+    from agentmemhub.product_guard import guard
+    guard(out, "L2 产物目录")
     out.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
     fl = FailureLog(out / "failures.jsonl")
@@ -1872,6 +1875,20 @@ def run(args) -> None:
         dom_list = [(n, m) for n, m in dom_list if n in bad]
         print("\n定向补跑 %d 个失败域（不全量重来）：%s"
               % (len(dom_list), [n[:18] for n, _ in dom_list][:5]))
+
+    # 本轮**尝试过的每个域**涉及哪些记忆 id。独立运行时没有 wiki.update 的
+    # `_l2_skip_ids` 帮着算 drop_ids —— 写盘被跳过（页数崩塌 / 换入失败）、
+    # 整域编译失败、细分失败的域，其输入**绝不能进新基线**：否则下轮 align
+    # 会以为已经编译过，这批脏数据就被静默掩盖了（与 wiki.update 同一判据）。
+    dom_input_ids: dict[str, set[int]] = {}
+    for name, members in dom_list:
+        mids: set[int] = set()
+        for p in members:
+            mids.update(int(x) for x in
+                        re.findall(r"\[m(\d+)\]", p.get("body") or ""))
+            mids.update(int(t[1:]) for t in (p.get("mids") or [])
+                        if t[1:].isdigit())
+        dom_input_ids[name] = mids
 
     all_titles = [p["title"] for p in pages]
     min_pages = int(args.min_pages) or _l2_cfg("min_pages", L2_MIN_PAGES)
@@ -2071,6 +2088,21 @@ def run(args) -> None:
                                partial=partial, fl=fl, dom_file=dom_file,
                                args=args, pages=pages, status=status,
                                scope_pages=getattr(args, "scope_pages", None))
+    # ⚠️ 中止后**绝不能往下走**（2026-12-08 修）：`finalize_outputs` 在覆盖率闸
+    # 判定"本轮不写盘"时返回空列表，但下面的 `build_manifest` 是**全库快照** ——
+    # 会把「全库输入 + 空域表 + 假的页数」写进 L2 基线。`wiki.update()` 检测到
+    # aborted 时只 `load_manifest` 保留"旧基线"，读到的却是这份刚被覆盖的坏基线
+    # ⇒ 之后 `align` 报"库未变化"，整批脏数据被永久掩盖；`domains:{}` 还会让
+    # 下一轮把所有 L1 文件当成新文件重新归域。
+    # 另外两个闸（`degrade_ratio` / `domain_missing`）本来就是 `return status`
+    # 早退，这里与之对齐。
+    if status.get("aborted"):
+        print("\n⚠️ 本轮已中止（%s）—— 不写编译基线，保留上一轮的锚点；"
+              "受影响输入下轮仍会被判成脏。"
+              % (status["aborted"],), flush=True)
+        _wlog(event="manifest_skipped", script="wiki_aggregate", stage="l2",
+              reason=status["aborted"])
+        return status
     # 报**本轮真正编译的页数**，不是合并后的域总页数：页级增量下两者不同
     # （2026-10-19 实测：只编 2 页，却因合并结果报成 203 页）。
     # 域总页数看 `status["pages_by_domain"]`。
@@ -2110,13 +2142,19 @@ def run(args) -> None:
                     "l1_files": sorted(f for f in files if f),
                     "mids": sorted(mids),
                 }
-            mf = wm.build_manifest("l2", db_path, extra={
+            written = set(status.get("written_domains") or [])
+            drop_ids: set[int] = set()
+            for name, mids in dom_input_ids.items():
+                if name not in written:
+                    drop_ids |= mids
+            mf = wm.build_manifest("l2", db_path, drop_ids=drop_ids, extra={
                 "src_dir": str(src), "n_pages": n_pages, "domains": dom_map})
             wm.write_manifest(wm.manifest_path(out, "l2"), mf)
             print("编译清单已写：%s（输入 %d 条 / %d 域）"
                   % (wm.manifest_path(out, "l2"), mf["n_inputs"], len(dom_map)))
             _wlog(event="manifest", script="wiki_aggregate", stage="l2",
-                  n_inputs=mf["n_inputs"], domains=len(dom_map))
+                  n_inputs=mf["n_inputs"], domains=len(dom_map),
+                  dropped_inputs=len(drop_ids))
         except Exception as e:                  # 旁路：清单失败不碰编译产物
             print("⚠️ 编译清单写入失败（不影响产物）：%s: %s" % (type(e).__name__, e))
     else:

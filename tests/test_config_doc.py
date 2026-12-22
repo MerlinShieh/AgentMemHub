@@ -223,3 +223,13 @@ def test_值里的井号不会被当成注释():
     rec = {e["path"]: e for e in entries if not e["is_section"]}
     assert rec["a.url"]["value_raw"] == "http://example.com/#anchor"
     assert rec["a.url"]["comment"] == ""
+
+
+def test_引号内井号不当注释_普通标量的撇号仍能拆尾注释():
+    rec = {e["path"]: e for e in config_doc.parse_annotated(
+        'a:\n  token: "abc # def" # 真注释\n  desc: it\'s fine # 说明\n'
+    ) if not e["is_section"]}
+    assert rec["a.token"]["value_raw"] == '"abc # def"'
+    assert rec["a.token"]["comment"] == "真注释"
+    assert rec["a.desc"]["value_raw"] == "it's fine"
+    assert rec["a.desc"]["comment"] == "说明"

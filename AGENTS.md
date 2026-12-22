@@ -20,6 +20,18 @@
    技术沉淀、踩坑解法、架构决策、用户明确要求记住的用 `high`；临时性、局部细节用 `low`。
    **别滥用 high**（什么都标 high 就失去区分度，与写后即评被废除同理）。
    `tags` 可选（字符串数组），供面板筛选与溯源；
+   `source_session_id` 可选，**只做溯源**（记"这条记忆来自哪个会话"），
+   不参与分组与召回排序；**不要为了填它专门多跑一次 shell**
+   （DSH 单次 shell 调用固定约 3.3 秒，`memory_save` 本身中位才 5.9 秒）——
+   本次会话里已经拿到过这个值时才传，不传由服务端自动推断兜底，留空也完全正常；
+   `source_project` 可选，**决定记忆归入哪个项目桶**（= wiki L1 的编译单位）。
+   **知道自己在改哪个项目时就传该项目的绝对路径**（服务端按 DSH 规则自动编码）——
+   这是最准的，因为服务端只猜得到工作区那一层；
+   不传时它先做**活动推断**（读会话日志统计路径频次、找含 `.git`/`pyproject.toml`
+   等标记的项目根，约 0.25s、有缓存、证据不足不猜），仍判不出才回退工作区。
+   同一项目的记忆进同一个桶，wiki 才能合并同类项；
+   `ttl_days` 可选，**只给短期结论传**（到期退出召回与 wiki 编译输入，但**不删数据**、
+   `status` 不变；缺省/`0` = 永不过期，上限 3650 天，见 `docs/memory-lifecycle.md` §15）；
 3. **写入后不需要立即评分**——价值分起点由 `importance` 决定（默认 0.6），
    之后由真实使用演化（👍/👎 反馈）；仅当用户明确说「这条很重要」
    时才用 `memory_score` 打 positive。（2026-09-11 起：写后即评已废除——
@@ -45,13 +57,17 @@
 - **安全边界不是"只绑回环"就够**：面板**没有鉴权**（`web/__init__.py` 默认 `127.0.0.1`），
   但浏览器里任意网页都能用 `<form method=POST>` 向本机端口发**简单请求**（不带预检、
   不受 CORS 约束）—— 而面板的 POST 有真实副作用（覆盖索引库、`rmtree` 产物目录、
-  删投喂素材）。所以 `web/app.py` 里有 `_same_site_guard` 中间件（非只读方法校验
-  `Origin` / `Sec-Fetch-Site`），`tests/test_guardrails.py` 守着 —— **这不是可选项**。
-  同批加固：`_wiki_out_guard`（`l1`/`l2` 必须落在配置的产物目录内）、
+  删投喂素材）。所以 `web/app.py` 里有 `_same_site_guard` 中间件：**所有方法**先校验
+  `Host` 是回环名（`localhost` / `127.0.0.0/8` / `::1`，防 DNS rebinding），非只读方法再校验
+  `Origin` / `Sec-Fetch-Site`，`tests/test_guardrails.py` 守着 —— **这不是可选项**。
+  同批加固：`_wiki_out_guard_any` / `_wiki_db_guard`（failures/retry/align 的 out/l1/l2/src/db
+  也要守，2026-12-17 补）、`/api/config` 的**服务端**脱敏 `_redact_config_view`
+  （entries/drift/env_overrides 的敏感值 → `***` + `masked=true`）、
   `snapshot._safe_sid`（快照 id 会拼进备份根并参与 `rmtree`，要挡 `..` 与盘符）、
   `feed.fetch` 的出网白名单（私网 / 回环 / 链路本地 / `100.64.0.0/10`（云元数据）/
-  `metadata.*` / 数字形主机名 `2130706433`——后者 `ipaddress` 判不出但 `getaddrinfo`
-  会解析成回环）。**投喂是"外部内容入口"**，它自己的四条闸见
+  `metadata.*` / 数字形主机名 `2130706433` / `127.1`——后者 `ipaddress` 判不出但 `getaddrinfo`
+  会解析成回环）——**2026-12-17 起每跳 `getaddrinfo` 校验所有解析 IP 都必须是公网并把连接
+  钉到该 IP**（Host 头与 TLS SNI 仍用原域名；`trust_env=False` 不读系统代理）。**投喂是"外部内容入口"**，它自己的四条闸见
   [`feed.md` §11](docs/modules/feed.md) 不变量 28–31（凭据检查必须落在 `ingest()` 而非
   `ingest_any()`、出网要逐跳校验、外部来的文件名先清洗再拼路径、purge 要连镜像一起清）。
 - **长任务是"单槽 + 协作式取消"**：`web/tasks.py` 的 `_CURRENT` 只有一个槽位，旧任务
@@ -63,6 +79,11 @@
   这类"半途停下比跑完更危险"的给 `False`）；③ 给 `timeout_s`。
   单槽**必须等线程真正退出才释放**，别图快改成"取消即释放"——那等于两个线程写同一份产物。
   `_snapshot()` 的僵尸检测（`running` 但线程已死 → 自动改 `error`）是兜底，不是可选项。
+  **自动触发/手动触发走 `wiki_triggers` 的 `logs/wiki_update.stop` 跨进程旗标**
+  （`POST /api/wiki/trigger/stop`，`should_stop` 按 `run_started` 比时间戳；旗标早于本次启动
+  不算），它们不在 `web.tasks` 单槽里，`/api/admin/job/cancel` 管不到。触发器旧锁
+  已迁到 `run_lock.exclusive_path()` 的操作系统字节锁；锁路径打不开/权限不足时
+  保守跳过（yield False），不再按 PID 或 3 小时猜锁是否过期。
 - **命令行的成败靠退出码，不靠打印**：`main()` 透传子命令返回的 int（`__main__.py` 走
   `raise SystemExit(main())`），`scripts/` 下各脚本的 `main()` 同理。2026-10-26 之前这里
   把返回值丢了、`main() -> None`、全仓没有 `sys.exit` —— 于是文档承诺的
@@ -107,8 +128,20 @@
   里有一条守护测试会在提交前拦住它。**注意该脚本是启发式**（按"键名在代码里
   出现过"判定）——像 `rag.retrieval.candidate_k` 这种"代码里有同名字段但 yaml
   配了不生效"的，它查不出来，需人工复核。
-- **面板结构**：**四标签页**「统一会话 / 记忆报表 / wiki知识库 / 设置」；会话页只做查看/删除/改标题
-  （记忆排除 UI 已下线，后端能力保留）；记忆页承载筛选/溯源/⭐加权/👍👎/蒸馏入口；
+- **面板结构**（2026-12-15 起）：**左侧可折叠层级侧栏**，三组：数据 → 统一会话 / 记忆报表；
+  知识库 → 浏览 / 运维 / 投喂；系统 → 设置。侧栏入口 `#sideNav`，页面状态走 hash 路由
+  （`#/convs`、`#/memories/...`、`#/ops/...`、`#/wiki/...`、`#/settings`），可跳转动作一律
+  真 `<a target="_blank">` 新标签页打开。
+  **统一会话** → **会话列表**（只做查看/删除/改标题；记忆排除 UI 已下线，后端能力保留）+
+  **记忆操作四子页**（提取会话 / 清洗数据 / 蒸馏记忆 / 写入记忆；`#/ops/*`，数据来自
+  `GET /api/admin/overview`、动作走 `/api/admin/*`；统一会话页已瘦身为一行摘要 + 精简表）。
+  **记忆报表** → 五子页：**记忆列表**（筛选/溯源/⭐加权/👍👎/时间线）、**检索记忆**
+  （`#/memories/search`，`GET /api/engine/search` 的 kind/origin/source 结果层筛选）、
+  **写入记忆**（`#/memories/write`，`POST /api/memories`：source=mcp 走 MCP memory_save 同一条
+  直写路径 / source=manual 只写 units；重复内容 409）、**记忆库健康**、**生命周期**（候选归档 ·
+  冲突处置 · 已归档恢复，M3.3 起；归档 = 召回层 + wiki 层双层退场，**不复用** `/api/engine/weight`
+  —— 那个退不掉 wiki 编译层；`#/memories/{list,search,write,health,lifecycle}`）。
+  记忆列表响应带 `allTotal`（忽略筛选的活跃数），侧栏徽章用它，不被筛选后 total 冲掉。
   **知识库页**展示**页面产物**（L2 蒸馏 + 外部投喂，用 `origin` 区分）—— 它与「统一会话」
   **零耦合**，数据**以磁盘为准**（不查投影表，因为投影是运维动作会滞后），正文由
   `agentmemhub/mdmini.py` 渲染（**先转义再套结构**，防注入）。
@@ -121,12 +154,23 @@
   两者不冲突，别拿 MCP 的约束去砍面板的能力。
   ⚠️ 投喂视图与浏览视图是**两层东西**：浏览看"转换后的知识页"、投喂看"转换前的素材"，
   别把素材管理塞进浏览（否则分不清"页面有问题"还是"源有问题"）。
-  **设置页**是**只读**的配置视图（`GET /api/config` + `agentmemhub/config_doc.py` 行扫描）：
+  **设置页**是**可编辑**的配置视图（`GET /api/config` + `agentmemhub/config_doc.py` 行扫描）：
   按模块分组、带 yaml 原注释、标出被环境变量覆盖的键，并做**配置体检**
   （`drift`：与 `agentmemhub.yaml.example` 比键集，报 `missing` / `obsolete` / `changed`）。
-  **没有 `PUT /api/config`**，因为目前没有任何代码路径会把配置写回 `agentmemhub.yaml`
-  （注释不会被程序冲掉）；要加写入口必须先做"按 `entries[].line` 文本级定点替换"，
-  而不是拆 `config/` 目录（成本与收益对比见 `docs/modules/config.md` §8）。
+  **写回走 `PUT /api/config`（2026-12-13 新增，推翻了此前"只读"的判断）**：
+  只替换该行**值那一段**（`config_doc.set_value`），注释/键顺序/缩进一个字节不动 ——
+  当初"写 yaml 会丢注释"的推论错在把 `yaml.safe_dump` 的**整篇重排**当成了"写"本身。
+  三层保护缺一不可：`config._CONFIG_META` **键白名单（未登记即只读）** →
+  `config_write.validate_raw`（类型/范围/enum，**拒绝换行**否则等于往 yaml 插新键）→
+  落盘前自检（仍可 `safe_load` + 该键读回等于新值 + 行数不变）+ `.bak` + 原子写。
+  **仍然不拆 `config/` 目录**：拆目录解决"多来源合并"，而本项目已有四种继承形态，
+  再叠文件级合并会让"这个键到底哪来的"失控（机制与实测见
+  [`docs/config-editable.md`](docs/config-editable.md)）。
+  ⚠️ **`GET /api/config` 与 `PUT` 必须读同一个 yaml**（`config_doc.default_config_path()`）——
+  曾一个读 `PROJECT_ROOT/agentmemhub.yaml`、一个写 `Config._file_path`，设了
+  `AGENTMEMHUB_CONFIG` 时会**显示 A、写 B**：界面看着没变，磁盘上已经变了。
+  ⚠️ 写回**不是**全进程热生效：面板自己 `config.reset()` 后立即读新值，MCP 服务端 /
+  wiki 批次要重启，响应里固定带 `restart_required`，UI 必须提示。
   ⚠️ 体检值上屏前必须**脱敏**（`changed.local_raw` / `obsolete[].value_raw` 里就是真实密钥）。
   ⚠️ **视图容器必须在 `#app` 内**：2026-10-24 新增设置页时把它拼到了 `#app` 闭合 `</div>`
   之后 —— `<div` 数量仍平衡、JS 也合法，但切过去整页空白，肉眼点不出。`tests/test_web_layout.py`
@@ -137,7 +181,7 @@
   时**不给回跳会话的按钮**（采集库已无该会话，给了就是死链）。
   会话与记忆通过 `session_uid`（全局递增）双向绑定跳转。
 - **测试纪律**：每次改动带测试；bug 修复先写复现测试（红→绿）；
-  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1381 passed / 1 skipped）。
+  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1911 passed / 1 skipped）。
   ⚠️ **别并发跑两个 `uv run`**（例如后台跑全量测试、前台又跑脚本）—— uv 会争用环境锁，
   实测导致 10 个毫不相干的测试假失败（snapshot / wiki_triggers），干净重跑即全绿。
   ⚠️ **`monkeypatch` 挡不住「活过测试的线程/子进程」**：MCP 的写入钩子会起 daemon
@@ -153,7 +197,13 @@
   已被同一道闸（`AGENTMEMHUB_TEST_SANDBOX`）覆盖的出口：
   `wiki_triggers._targets()`（抛）、`wiki_batch._repair_client()`（返回 `None`）、
   `wiki_aggregate.make_client()`（抛）、`batch_client`（抛 `BatchError`）、
-  **`notify.pushplus_send()`（返回 `{"skipped": "test_sandbox"}`）**。
+  **`notify.pushplus_send()`（返回 `{"skipped": "test_sandbox"}`）**、
+  **`product_guard.guard()`（目标落在 `exports/` 内即抛，2026-12-13 加）**。
+  后者挂在四个**落盘入口**上：`wiki.update()`、`wiki_compile.compile_all` /
+  `compile_one`、`wiki_aggregate.run` —— 产物是**花钱跑出来的**（上次全量 L2 约 ¥6.57、
+  L1+L2 增量约 ¥26），不能让"忘了传 `tmp_path`"静默改写它（2026-09-26 真发生过：
+  真实 `out_l1` 从 224 页被删到 25 页）。测试一律写 `tmp_path`，
+  守卫 `tests/test_product_guard.py`。
   **2026-10-12 实测事故（第三例）**：`notify()` 默认 `push_too=True`，而
   `_notify_cfg()` 刻意绕过 config 单例**直读真实 yaml**（为"填完 token 立刻生效"）——
   两者相加 ⇒ `tests/test_notify.py` 里 **7 处"只测落库"的 warning/error 调用
@@ -212,6 +262,14 @@
   六路召回与准入、价值体系、快照回滚、运维速查、演进时间线（**改动架构先读它**）
 - `docs/branch-milestones.md` — 分支里程碑时间线（四个大里程碑 + 即将做的事）
 - `docs/memory-deletion.md` — 记忆软删除与 wiki 引用状态（**设计基准，待实施**）
+- `docs/memory-lifecycle.md` — **记忆生命周期**：衰减（M1）/ 冲突检测（M2）/
+  分层淘汰（M3）的设计与实施记录。含两次被实测推翻的判断（§11.3 规则精度四轮收敛、
+  §12.2「superseded 旧方」恒空），以及**归档必须双层退场 + 双投影**的踩坑实录
+  （§11.5）。入口设计在 §6，M3.1 数据层实施记录在 §12
+- `docs/lifecycle-panel-plan.md` — **M3 面板生命周期视图的实施计划**：
+  已实现 / 待做的边界、HTTP 与面板设计、归档/恢复语义、验收标准与待拍板项
+  （**动 M3.4 收尾前先读它**）。M3.1（数据层）/ M3.2（HTTP）/ M3.3（面板）已落地，
+  实施记录在 `docs/memory-lifecycle.md` §12–§14
 - `README.md` — 使用说明与快速开始（含「记忆蒸馏」「Agent 协作配置」章节）
 - `ARCHITECTURE.md` — 架构说明
 - `docs/memory-distillation.md` — 记忆蒸馏的设计与实施记录
@@ -222,7 +280,7 @@
   看 `docs/modules/batch-offline.md`；要**为什么这么设计**看 `batch-offline-plan.md`
 - `docs/batch-offline-plan.md` — 离线批处理接入计划（A2 · MiMo Batch API）：
   决策记录 D1–D6、三段式流水线状态机、里程碑 M0–M6 追踪表与风险清单
-  （**动工前先读它**；M0–M3 已落地，M4/M5 的核心也已做，剩 M6 收尾）
+  （**动工前先读它**；M0–M6 **全部完成**，2026-10-04 收尾，见该文 §17.5）
 - `docs/modules/*.md` — **按职责域的模块文档**（改代码前先读对应那份）：
   `wiki.md`（两级编译/触发器/链接验收）、`config.md`（配置继承与僵尸键）、
   `notify.md`（通知：落库 / 推送策略 / **怎么加一个新推送渠道**）、
@@ -231,6 +289,9 @@
   每个 event 的字段含义与用途（**加新事件必须登记在此**）
 - `docs/model-selection.md` — LLM 模型选型与定价（推荐 MiMo / 免费 LongCat）
 - `docs/API.md` — 对外接口契约（HTTP / MCP / CLI；含长任务约定与错误语义）
+- `docs/project-buckets.md` — **项目分桶**：MCP 记忆为何按「项目」而非「按日」归组、
+  DSH `projectKey()` 编码规则、历史迁移（LLM 分组 + 两张表）与三条踩坑（文件名截断 /
+  双表关联差一个字符 / `full-run` 不重编 L1）
 - `docs/recall-fusion.md` — 召回融合的机制与实测数据（**最新权威描述见 `docs/data-architecture.md` §4**）
 - `docs/branch-divergence.md` — 分支差异记录（`feat/llm-wiki` 相对 `main`）
 - `docs/EXAMPLES.md` — SQL / CLI / Python 查询示例

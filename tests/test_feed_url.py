@@ -332,3 +332,26 @@ def test_doc_time优先元数据再Last_Modified():
     assert t2 != now and time.strftime("%Y", time.localtime(t2)) == "2026"
     # ③ 都没有 → 兜底
     assert F.doc_time_of({}, {}, fallback=now) == now
+
+def test_图片本地化_短src不污染正文(tmp_path, monkeypatch):
+    """替换只能发生在 `<img src>` 那一段。
+
+    旧实现用 `out.replace(u.encode(), rel.encode())` 对整篇 HTML 做子串替换：
+    本地另存页里 `<img src="1">` 很常见，而正文也有 `1`、`2024` —— 一次替换会
+    把正文里的所有 `1` 改成本地图片路径，抽出来的 markdown 直接是垃圾，
+    质量自评还发现不了（它基于同一份被改坏的 HTML）。
+    """
+    from agentmemhub.feed import fetch as fmod
+
+    img = tmp_path / "x.png"
+    img.write_bytes(b"PNGDATA")
+    monkeypatch.setattr(fmod, "_local_image_path", lambda src, base_dir: str(img))
+
+    html = '正文里有个 1 和 2024 年，<img alt="a" src="1"> 结束'.encode("utf-8")
+    out, n, _warns = fmod.localize_html_images(
+        html, page_url="https://e.com/p",
+        put_bytes=lambda u, data: "../mirror/x.png", base_dir=None)
+    s = out.decode("utf-8")
+    assert n == 1
+    assert 'src="../mirror/x.png"' in s, s
+    assert "正文里有个 1 和 2024 年" in s, f"正文被改坏：{s}"

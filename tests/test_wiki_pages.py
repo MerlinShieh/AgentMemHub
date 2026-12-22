@@ -54,7 +54,7 @@ def client(tmp_path):
     from starlette.testclient import TestClient
 
     from agentmemhub.web.app import create_app
-    return TestClient(create_app(tmp_path / "admin.db"))
+    return TestClient(create_app(tmp_path / "admin.db"), base_url="http://127.0.0.1:8086")
 
 
 @pytest.fixture()

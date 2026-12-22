@@ -144,23 +144,140 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 <body class="min-h-screen font-sans antialiased">
 
 <!-- ============ MAIN CONTENT ============ -->
-<div id="app" class="min-h-screen flex flex-col">
+<div id="app" class="min-h-screen flex">
+  <!-- 左侧导航（2026-12-15 改版：原顶部四个标签 → 可折叠的层级侧栏）
+       一级分组：数据 / 知识库 / 系统；二级页面：统一会话、记忆报表 …
+       宽屏可收成图标栏；窄屏（≤900px）是临时抽屉，由 #sideMenuBtn 打开。 -->
+  <aside id="sideNav" class="side-nav" aria-label="主导航">
+    <div class="side-head">
+      <div class="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground shadow-sm">
+        <i data-lucide="history" class="h-5 w-5"></i>
+      </div>
+      <div class="side-brand min-w-0 leading-tight">
+        <h1 class="truncate text-[15px] font-semibold text-foreground">AgentMemHub 记忆面板</h1>
+        <p class="truncate text-[11px] text-muted-foreground" id="srcLabel">正在连接本地数据库…</p>
+      </div>
+    </div>
+    <nav id="sideMenu" class="side-menu" aria-label="页面菜单">
+      <div class="side-group" data-group="data">
+        <button type="button" class="side-group-btn" data-group-toggle="data" aria-expanded="true" aria-controls="sideGroupData">
+          <span class="side-label">数据</span><i data-lucide="chevron-down" class="side-caret h-3.5 w-3.5"></i>
+        </button>
+        <div id="sideGroupData" class="side-items">
+          <!-- 「统一会话」扩成二级分组（2026-12-15 改版）：会话列表 + 记忆操作四步（提取→清洗→蒸馏→写入） -->
+          <div class="side-group side-group-sub" data-group="convs">
+            <button type="button" class="side-group-btn side-group-btn-sub" data-group-toggle="convs" aria-expanded="true" aria-controls="sideGroupConvs">
+              <i data-lucide="messages-square" class="h-3.5 w-3.5"></i>
+              <span class="side-label">统一会话</span>
+              <span id="tabConvCount" class="side-badge tnum"></span>
+              <i data-lucide="chevron-down" class="side-caret h-3.5 w-3.5"></i>
+            </button>
+            <div id="sideGroupConvs" class="side-items side-subitems">
+              <button id="tabConvs" data-tab="convs" class="side-item side-subitem" title="统一会话 · 会话列表">
+                <i data-lucide="list" class="h-3.5 w-3.5"></i>
+                <span class="side-label">会话列表</span>
+              </button>
+              <button id="opsTabIngest" data-ops="ingest" class="side-item side-subitem" title="记忆操作 · 提取会话（Agent 会话 → 采集库）">
+                <i data-lucide="download" class="h-3.5 w-3.5"></i>
+                <span class="side-label">提取会话</span>
+              </button>
+              <button id="opsTabClean" data-ops="clean" class="side-item side-subitem" title="记忆操作 · 清洗数据（删系统注入事件）">
+                <i data-lucide="eraser" class="h-3.5 w-3.5"></i>
+                <span class="side-label">清洗数据</span>
+              </button>
+              <button id="opsTabDistill" data-ops="distill" class="side-item side-subitem" title="记忆操作 · 蒸馏记忆（LLM 提炼）">
+                <i data-lucide="sparkles" class="h-3.5 w-3.5"></i>
+                <span class="side-label">蒸馏记忆</span>
+              </button>
+              <button id="opsTabPush" data-ops="push" class="side-item side-subitem" title="记忆操作 · 写入记忆（向量化）">
+                <i data-lucide="zap" class="h-3.5 w-3.5"></i>
+                <span class="side-label">写入记忆</span>
+              </button>
+            </div>
+          </div>
+          <!-- 「记忆报表」扩成二级分组（2026-12-15）：记忆列表 + 语义检索 / 记忆库健康 / 生命周期 -->
+          <div class="side-group side-group-sub" data-group="mems">
+            <button type="button" class="side-group-btn side-group-btn-sub" data-group-toggle="mems" aria-expanded="true" aria-controls="sideGroupMems">
+              <i data-lucide="brain" class="h-3.5 w-3.5"></i>
+              <span class="side-label">记忆报表</span>
+              <span id="tabMemCount" class="side-badge tnum"></span>
+              <i data-lucide="chevron-down" class="side-caret h-3.5 w-3.5"></i>
+            </button>
+            <div id="sideGroupMems" class="side-items side-subitems">
+              <button id="memTabList" data-msub="list" class="side-item side-subitem" title="记忆报表 · 记忆列表">
+                <i data-lucide="list" class="h-3.5 w-3.5"></i>
+                <span class="side-label">记忆列表</span>
+              </button>
+              <button id="memTabSearch" data-msub="search" class="side-item side-subitem" title="记忆报表 · 检索记忆">
+                <i data-lucide="radar" class="h-3.5 w-3.5"></i>
+                <span class="side-label">检索记忆</span>
+              </button>
+              <button id="memTabWrite" data-msub="write" class="side-item side-subitem" title="记忆报表 · 写入记忆">
+                <i data-lucide="pencil" class="h-3.5 w-3.5"></i>
+                <span class="side-label">写入记忆</span>
+              </button>
+              <button id="memTabHealth" data-msub="health" class="side-item side-subitem" title="记忆报表 · 记忆库健康">
+                <i data-lucide="activity" class="h-3.5 w-3.5"></i>
+                <span class="side-label">记忆库健康</span>
+              </button>
+              <button id="memTabLifecycle" data-msub="lifecycle" class="side-item side-subitem" title="记忆报表 · 生命周期">
+                <i data-lucide="archive" class="h-3.5 w-3.5"></i>
+                <span class="side-label">生命周期</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- wiki知识库：与"统一会话"零耦合（蒸馏产物 + 外部投喂都是**页面**，不是会话） -->
+      <div class="side-group" data-group="wiki">
+        <button type="button" class="side-group-btn" data-group-toggle="wiki" aria-expanded="true" aria-controls="sideGroupWiki">
+          <span class="side-label">知识库</span><i data-lucide="chevron-down" class="side-caret h-3.5 w-3.5"></i>
+        </button>
+        <div id="sideGroupWiki" class="side-items">
+          <button id="wkTabBrowse" data-wiki-sub="browse" class="side-item" title="知识库 · 浏览">
+            <i data-lucide="book-open" class="h-3.5 w-3.5"></i>
+            <span class="side-label">浏览</span>
+            <span id="tabWikiCount" class="side-badge tnum"></span>
+          </button>
+          <button id="wkTabOps" data-wiki-sub="ops" class="side-item" title="知识库 · 运维">
+            <i data-lucide="wrench" class="h-3.5 w-3.5"></i>
+            <span class="side-label">运维</span>
+            <span id="wkOpsBadge" class="side-badge side-badge-warn hidden"></span>
+          </button>
+          <button id="wkTabFeed" data-wiki-sub="feed" class="side-item" title="知识库 · 投喂">
+            <i data-lucide="inbox" class="h-3.5 w-3.5"></i>
+            <span class="side-label">投喂</span>
+          </button>
+        </div>
+      </div>
+      <div class="side-group" data-group="settings">
+        <button type="button" class="side-group-btn" data-group-toggle="settings" aria-expanded="true" aria-controls="sideGroupSettings">
+          <span class="side-label">系统</span><i data-lucide="chevron-down" class="side-caret h-3.5 w-3.5"></i>
+        </button>
+        <div id="sideGroupSettings" class="side-items">
+          <button id="tabSettings" data-tab="settings" class="side-item" title="设置">
+            <i data-lucide="settings" class="h-3.5 w-3.5"></i>
+            <span class="side-label">设置</span>
+          </button>
+        </div>
+      </div>
+    </nav>
+    <div class="side-foot">
+      <button id="sideCollapseBtn" type="button" class="side-collapse" title="折叠为图标栏">
+        <i data-lucide="panel-left-close" class="h-4 w-4"></i><span class="side-label">收起侧栏</span>
+      </button>
+    </div>
+  </aside>
+  <div id="sideScrim" class="side-scrim"></div>
+  <div id="mainCol" class="flex min-w-0 flex-1 flex-col">
   <!-- Top bar -->
   <header class="sticky top-0 z-30 border-b border-border bg-card/80 backdrop-blur supports-[backdrop-filter]:bg-card/60">
     <div class="flex items-center gap-3 px-5 py-3">
-      <div class="flex items-center gap-2.5">
-        <div class="grid h-9 w-9 place-items-center rounded-lg bg-primary text-primary-foreground shadow-sm">
-          <i data-lucide="history" class="h-5 w-5"></i>
-        </div>
-        <div class="leading-tight">
-          <h1 class="text-[15px] font-semibold text-foreground">AgentMemHub 记忆面板</h1>
-          <p class="text-[11px] text-muted-foreground" id="srcLabel">正在连接本地数据库…</p>
-        </div>
-      </div>
+      <button id="sideMenuBtn" type="button" class="side-menu-btn" title="打开菜单" aria-label="打开菜单">
+        <i data-lucide="menu" class="h-4 w-4"></i>
+      </button>
+      <div id="crumbLabel" class="truncate text-[13px] font-semibold text-foreground"></div>
       <div class="ml-auto flex items-center gap-2">
-        <button id="logsToggleBtn" class="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted transition-colors">
-          <i data-lucide="scroll-text" class="h-3.5 w-3.5 text-primary"></i>操作日志
-        </button>
         <button id="exportBtn" class="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted transition-colors">
           <i data-lucide="download" class="h-3.5 w-3.5"></i>导出
         </button>
@@ -169,31 +286,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         </button>
       </div>
     </div>
-    <!-- Tabs：统一会话 / 记忆报表 / wiki知识库（筛选栏随标签页切换） -->
-    <div class="flex items-center gap-1 border-t border-border px-5 pt-1.5">
-      <button id="tabConvs" data-tab="convs"
-              class="tab-btn -mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        <i data-lucide="messages-square" class="h-3.5 w-3.5"></i>统一会话
-        <span id="tabConvCount" class="tnum rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground"></span>
-      </button>
-      <button id="tabMems" data-tab="memories"
-              class="tab-btn -mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        <i data-lucide="brain" class="h-3.5 w-3.5"></i>记忆报表
-        <span id="tabMemCount" class="tnum rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground"></span>
-      </button>
-      <!-- wiki知识库：与"统一会话"零耦合（蒸馏产物 + 外部投喂都是**页面**，不是会话） -->
-      <button id="tabWiki" data-tab="wiki"
-              class="tab-btn -mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        <i data-lucide="library" class="h-3.5 w-3.5"></i>wiki知识库
-        <span id="tabWikiCount" class="tnum rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground"></span>
-      </button>
-      <!-- 设置：统一配置的**只读**视图（连 yaml 注释一起看）。与数据页解耦：
-           配置不随筛选条件变，也不该被误当成"可以点点就改"的地方 -->
-      <button id="tabSettings" data-tab="settings"
-              class="tab-btn -mb-px inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        <i data-lucide="settings" class="h-3.5 w-3.5"></i>设置
-      </button>
-    </div>
+    <!-- 顶部标签栏已移除：四个页面（+ wiki 的浏览/运维/投喂）都改到左侧 #sideNav 的分组菜单里 -->
     <!-- Filter bar：统一会话 -->
     <div id="convFilterBar" class="flex flex-wrap items-center gap-2 border-t border-border bg-card/60 px-5 py-2.5">
       <div class="relative" id="agentFilterWrap">
@@ -306,6 +399,12 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         <input id="memKw" type="text" placeholder="关键字（内容 / 主题）"
                class="w-full rounded-md border border-input bg-card py-1.5 pl-8 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring">
       </div>
+      <label id="memExpiredWrap" class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground hover:bg-muted"
+             title="勾上后包含 TTL 已过期的记忆（它们已退出召回与 wiki 编译输入，账本仍在，可取消或续期）">
+        <input id="memIncludeExpired" type="checkbox" class="h-3 w-3 accent-primary">
+        <span>含过期</span>
+        <span id="memExpiredCount" class="hidden rounded bg-error-soft px-1.5 text-[10px] font-semibold text-error">0</span>
+      </label>
       <button id="memResetBtn" class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
         <i data-lucide="rotate-ccw" class="h-3.5 w-3.5"></i>重置
       </button>
@@ -332,58 +431,11 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 
   <!-- ============ 视图：统一会话（Tab 1） ============ -->
   <div id="viewConvs">
-  <!-- Stat cards -->
-  <section class="grid grid-cols-2 gap-3 px-5 py-4 lg:grid-cols-5">
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">会话总数</span><i data-lucide="messages-square" class="h-4 w-4 text-primary"></i></div>
-      <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="statConv">—</div>
-    </div>
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">事件总数</span><i data-lucide="list-tree" class="h-4 w-4 text-primary"></i></div>
-      <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="statEvt">—</div>
-    </div>
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">工具调用数</span><i data-lucide="wrench" class="h-4 w-4 text-primary"></i></div>
-      <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="statTool">—</div>
-    </div>
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">涉及模型</span><i data-lucide="cpu" class="h-4 w-4 text-primary"></i></div>
-      <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="statModel">—</div>
-    </div>
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">活跃工作区</span><i data-lucide="folder-tree" class="h-4 w-4 text-primary"></i></div>
-      <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="statWs">—</div>
-    </div>
-  </section>
-
-  <!-- Charts -->
-  <section class="grid grid-cols-1 gap-3 px-5 pb-4 lg:grid-cols-3">
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm lg:col-span-2">
-      <div class="mb-2 flex items-center gap-2"><i data-lucide="trending-up" class="h-4 w-4 text-primary"></i><span class="text-xs font-medium text-foreground">每日会话创建趋势</span><span class="ml-auto text-[10px] text-muted-foreground">拖拽框选日期区间以筛选</span></div>
-      <div class="relative h-48" id="trendBox"><canvas id="trendChart"></canvas><div id="dragRect" class="pointer-events-none absolute hidden border border-primary/60 bg-primary/15" style="top:0;bottom:0"></div></div>
-    </div>
-    <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-      <div class="mb-2 flex items-center gap-2"><i data-lucide="pie-chart" class="h-4 w-4 text-primary"></i><span class="text-xs font-medium text-foreground">各 Agent 会话占比</span></div>
-      <div class="h-48"><canvas id="pieChart"></canvas></div>
-    </div>
-  </section>
-
-  <!-- 记忆索引板块（原 enginePanel）已迁移为「记忆报表」标签页 —— 见 viewMemories -->
-
-
-  <!-- 操作日志 -->
-  <section id="logsPanel" class="hidden px-5 pb-4">
-    <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
-      <div class="flex flex-wrap items-center gap-2">
-        <i data-lucide="scroll-text" class="h-4 w-4 text-primary"></i>
-        <h2 class="text-sm font-semibold text-foreground">操作日志</h2>
-        <span class="text-[11px] text-muted-foreground">统一日志目录 &lt;程序根&gt;/logs/：web.log（面板操作）/ cli.log（终端操作）/ tasks/&lt;任务id&gt;.log（任务完整输出）</span>
-        <button id="logsRefreshBtn"
-                class="ml-auto inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted transition-colors">
-          <i data-lucide="refresh-cw" class="h-3.5 w-3.5"></i>刷新
-        </button>
-      </div>
-      <pre id="logsOut" class="mt-2 max-h-72 overflow-y-auto rounded-md bg-muted/40 p-2 text-[10.5px] leading-relaxed text-muted-foreground scroll-thin"></pre>
+  <!-- 2026-12-15 视图瘦身：统计卡 / 趋势图 / 饼图 / 操作日志块已移除，总览数字收敛成一行小字 -->
+  <section class="px-5 pt-4">
+    <div class="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3.5 py-2 text-[11px] text-muted-foreground shadow-sm">
+      <i data-lucide="info" class="h-3.5 w-3.5 text-primary"></i>
+      <span id="convSummaryLine">—</span>
     </div>
   </section>
 
@@ -408,11 +460,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
               <th class="w-8 px-3 py-2"><input type="checkbox" id="selectAll" class="h-3.5 w-3.5 rounded border-border text-primary focus:ring-ring"></th>
               <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-sort="source">Agent</th>
               <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-sort="title">会话标题</th>
-              <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-sort="model">模型</th>
-              <th class="px-3 py-2">工作目录</th>
               <th class="cursor-pointer select-none px-3 py-2 text-right hover:text-foreground" data-sort="eventCount">事件数</th>
-              <th class="px-3 py-2">角色分布</th>
-              <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-sort="createdAt">创建时间</th>
               <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-sort="updatedAt">更新时间</th>
               <th class="px-3 py-2 text-right">操作</th>            </tr>
           </thead>
@@ -437,43 +485,10 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 
   <!-- ============ 视图：记忆报表（Tab 2） ============ -->
   <div id="viewMemories" class="hidden">
-    <!-- 记忆操作（数据流水线：提取 → 清洗 → 蒸馏 → 写入 → 评分） -->
-    <section class="px-5 py-4">
-      <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
-        <div class="flex flex-wrap items-center gap-2">
-          <i data-lucide="database" class="h-4 w-4 text-primary"></i>
-          <span class="text-xs font-medium text-foreground">记忆操作</span>
-          <select id="adminSource" title="选择要操作的 Agent（全部=所有已发现的数据源）"
-                  class="rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring">
-            <option value="">全部 Agent</option>
-          </select>
-          <button id="adminIngestBtn" title="从各 Agent 源文件提取会话，写入统一采集库"
-                  class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
-            <i data-lucide="download" class="h-3.5 w-3.5 text-primary"></i>提取会话入库
-          </button>
-          <button id="adminCleanBtn" title="删除系统注入事件（预览后执行，重建 FTS 与计数）"
-                  class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
-            <i data-lucide="eraser" class="h-3.5 w-3.5 text-primary"></i>清洗数据
-          </button>
-          <button id="adminDistillBtn" title="用 LLM 把原始会话提炼为结构化记忆（去噪：丢弃寒暄与过程叙述；幂等可重复执行）"
-                  class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
-            <i data-lucide="sparkles" class="h-3.5 w-3.5 text-primary"></i>蒸馏记忆
-          </button>
-          <button id="adminPushBtn" title="把采集库的会话向量化写入记忆索引（增量、幂等）"
-                  class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
-            <i data-lucide="upload" class="h-3.5 w-3.5 text-primary"></i>写入记忆
-          </button>
-          <!-- 自动评分入口已隐藏（蒸馏置信度 + 👍/👎 已覆盖质量把关；CLI: python -m agentmemhub score） -->
-          <span class="ml-auto flex items-center gap-1.5">
-            <span id="engineDot" class="h-2 w-2 rounded-full bg-muted-foreground"></span>
-            <span id="engineState" class="text-xs text-muted-foreground">检测中…</span>
-            <span id="engineMeta" class="tnum text-[11px] text-muted-foreground"></span>
-          </span>
-        </div>
-        <div id="engineHint" class="mt-2 hidden text-[11px] text-muted-foreground"></div>
-      </div>
-    </section>
-
+    <!-- 2026-12-15：「记忆报表」也扩成二级菜单（记忆列表 / 语义检索 / 记忆库健康 / 生命周期），
+         与「统一会话 → 记忆操作」同一套侧栏子项（data-msub）+ 哈希路由（#/memories/<子页>）。
+         四个 <section> 各包一个 .mem-pane，由 memShowSub() 只显示当前子页；默认 = 记忆列表。 -->
+    <div id="memPaneHealth" class="mem-pane hidden">
     <!-- 记忆库健康（一致性巡检：三项不变量 + 一键回收滞留投影） -->
     <section class="px-5 pb-4">
       <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
@@ -498,23 +513,123 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       </div>
     </section>
 
-    <!-- 语义检索（按相关度召回；结果可点开原始会话） -->
+    </div><!-- /memPaneHealth -->
+
+    <div id="memPaneLifecycle" class="mem-pane hidden">
+    <!-- 记忆生命周期（M3）：候选归档 / 冲突处置 / 已归档恢复。
+         数据全部来自 /api/lifecycle/*；"归档 = 召回层 + wiki 层双层退场、
+         双投影一起锁"由后端 lifecycle.py 封死，这里只做展示与二次确认。 -->
+    <section class="px-5 pb-4">
+      <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+        <div class="flex flex-wrap items-center gap-2">
+          <i data-lucide="archive" class="h-4 w-4 text-primary"></i>
+          <span class="text-xs font-medium text-foreground">生命周期</span>
+          <span id="lifecycleChips" class="flex flex-wrap items-center gap-1 text-[10px]"></span>
+          <span class="text-[10px] text-muted-foreground">
+            候选 = 创建满 90 天且最近 90 天零召回命中；<b>已归档 / 已加权的不列出</b>。
+            归档可逆，下次 wiki 增量会重编受影响页面。
+          </span>
+          <span class="ml-auto flex items-center gap-1.5">
+            <button id="lifecycleRefreshBtn" title="重新拉取候选 / 冲突 / 已归档（只读，不写库）"
+                    class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
+              <i data-lucide="refresh-cw" class="h-3.5 w-3.5 text-primary"></i>刷新
+            </button>
+            <button id="lifecycleArchiveBtn" disabled
+                    title="归档选中的记忆：撤出召回面 + 不进 wiki（两层都可逆）"
+                    class="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50 transition-colors">
+              <i data-lucide="archive" class="h-3.5 w-3.5 text-primary"></i><span id="lifecycleArchiveBtnLabel">归档所选</span>
+            </button>
+          </span>
+        </div>
+        <div id="lifecycleCandidates" class="mt-2.5 max-h-72 space-y-1 overflow-y-auto scroll-thin"></div>
+        <div id="lifecycleEmpty" class="mt-2.5 hidden text-[11px] text-muted-foreground">
+          没有满足条件的候选（需创建满 90 天且最近 90 天零召回命中）。
+        </div>
+
+        <div class="mt-3 border-t border-border pt-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <i data-lucide="git-compare" class="h-3.5 w-3.5 text-primary"></i>
+            <span class="text-[11px] font-medium text-foreground">冲突队列</span>
+            <span id="lifecycleConflictCount" class="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">—</span>
+            <span class="text-[10px] text-muted-foreground">被新结论取代的旧记忆；三种处置都可逆</span>
+          </div>
+          <div id="lifecycleConflicts" class="mt-2 max-h-64 space-y-1.5 overflow-y-auto scroll-thin"></div>
+          <div id="lifecycleConflictEmpty" class="mt-2 hidden text-[11px] text-muted-foreground">暂无待处置冲突</div>
+        </div>
+
+        <div class="mt-3 border-t border-border pt-2.5">
+          <button id="lifecycleArchivedToggle" class="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+            <i data-lucide="package-open" class="h-3.5 w-3.5 text-primary"></i>
+            <span>已归档</span>
+            <span id="lifecycleArchivedCount" class="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">—</span>
+            <span class="text-[10px] font-normal text-muted-foreground">（点开展开，可恢复）</span>
+          </button>
+          <div id="lifecycleArchived" class="mt-2 hidden max-h-56 space-y-1 overflow-y-auto scroll-thin"></div>
+        </div>
+      </div>
+    </section>
+
+    </div><!-- /memPaneLifecycle -->
+
+    <div id="memPaneSearch" class="mem-pane hidden">
+    <!-- 检索记忆（2026-12-15 改造：语义检索 + 结果层筛选 + 列表展示） -->
     <section class="px-5 pb-4">
       <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
         <div class="flex flex-wrap items-center gap-2">
           <i data-lucide="radar" class="h-4 w-4 text-primary"></i>
-          <span class="text-xs font-medium text-foreground">语义检索</span>
-          <span class="text-[10px] text-muted-foreground">按相关度召回（向量 + 全文混合评分；与下方报表的关键字 LIKE 筛选用途不同），回车触发，结果可点开原始会话</span>
+          <span class="text-xs font-medium text-foreground">检索记忆</span>
+          <span class="text-[10px] text-muted-foreground">语义检索（向量 + 全文混合评分；与「记忆列表」的关键字 LIKE 不同），可对命中结果按层级 / 来源 / 性质筛选，列表展示，可点开命中的会话或知识页</span>
         </div>
-        <div class="relative mt-2 w-full">
-          <i data-lucide="search" class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"></i>
-          <input id="engineKw" type="text" placeholder="语义检索记忆（例：部署、依赖修复…），回车触发"
-                 class="w-full rounded-md border border-input bg-background py-1.5 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+          <div class="relative min-w-[240px] flex-1">
+            <i data-lucide="search" class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"></i>
+            <input id="engineKw" type="text" placeholder="检索记忆（例：部署、依赖修复…），回车检索"
+                   class="w-full rounded-md border border-input bg-background py-1.5 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+          </div>
+          <button id="engineSearchBtn" type="button"
+                  class="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90">
+            <i data-lucide="radar" class="h-3.5 w-3.5"></i>检索
+          </button>
         </div>
-        <div id="engineHits" class="mt-2 hidden max-h-72 space-y-1.5 overflow-y-auto scroll-thin"></div>
+        <div class="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+          <label class="flex items-center gap-1 text-muted-foreground">层级
+            <select id="engineKind" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="">全部层级</option>
+              <option value="page">知识页</option>
+              <option value="memory">记忆</option>
+              <option value="message">会话消息</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-muted-foreground">来源
+            <select id="engineSource" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="">全部来源</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-muted-foreground">性质
+            <select id="engineOrigin" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="">全部性质</option>
+              <option value="native">自有沉淀</option>
+              <option value="external">外部投喂</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1 text-muted-foreground">条数
+            <select id="engineTop" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="20">20 条</option>
+              <option value="30">30 条</option>
+              <option value="50">50 条</option>
+            </select>
+          </label>
+          <button id="engineResetBtn" type="button"
+                  class="rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted">重置筛选</button>
+        </div>
+        <div id="engineMeta" class="mt-1.5 text-[10.5px] text-muted-foreground"></div>
       </div>
+      <div id="engineHits" class="mt-2 hidden overflow-x-auto scroll-thin rounded-xl border border-border bg-card shadow-sm"></div>
     </section>
 
+    </div><!-- /memPaneSearch -->
+
+    <div id="memPaneList" class="mem-pane">
     <!-- 记忆列表（蒸馏终稿 ∪ Agent 手动写入） -->
     <section class="flex-1 px-5 pb-8">
       <div class="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
@@ -537,8 +652,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
                 <th class="cursor-pointer select-none whitespace-nowrap px-3 py-2 hover:text-foreground" data-msort="confidence" title="点击按置信度排序（高→低）">置信</th>
                 <th class="cursor-pointer select-none whitespace-nowrap px-3 py-2 hover:text-foreground" data-msort="status" title="点击按状态排序（新型→重复）">状态</th>
                 <th class="cursor-pointer select-none whitespace-nowrap px-3 py-2 hover:text-foreground" data-msort="source" title="点击按来源排序">来源</th>
-                <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-msort="conversation" title="点击按来源会话标题排序">来源会话</th>
+                <th class="cursor-pointer select-none px-3 py-2 hover:text-foreground" data-msort="conversation" title="这条记忆来自哪个会话：MCP 直写显示写入会话（dsh:…，不可跳转），蒸馏记忆显示统一会话标题（可点击跳转）">来源会话</th>
                 <th class="cursor-pointer select-none whitespace-nowrap px-3 py-2 hover:text-foreground" data-msort="time" title="点击按时间排序">时间</th>
+                <th class="whitespace-nowrap px-3 py-2" title="TTL 到期时间。到期后退出召回与 wiki 编译输入，但账本不删（可取消或续期）">过期</th>
                 <th class="cursor-pointer select-none whitespace-nowrap px-3 py-2 text-right hover:text-foreground" data-msort="value" title="点击按分值排序">分数</th>
                 <th class="whitespace-nowrap px-3 py-2 text-right">操作</th>
               </tr>
@@ -567,20 +683,306 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         </div>
       </div>
     </section>
-  </div><!-- /viewMemories -->
+    </div><!-- /memPaneList -->
+    <div id="memPaneWrite" class="mem-pane hidden">
+    <!-- 写入记忆（2026-12-15）：直接写一条 —— MCP 写入（同 memory_save）/ 手动写入（仅召回 units） -->
+    <section class="px-5 pb-4">
+      <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+        <div class="flex flex-wrap items-center gap-2">
+          <i data-lucide="pencil" class="h-4 w-4 text-primary"></i>
+          <span class="text-xs font-medium text-foreground">写入记忆</span>
+          <span class="text-[10px] text-muted-foreground">直接写一条记忆（不经过会话提取与蒸馏）；服务端做内容校验与幂等去重，重复内容返回 409</span>
+        </div>
+        <div class="mt-2 grid gap-2 md:grid-cols-2">
+          <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-border p-2.5 hover:bg-muted/40">
+            <input type="radio" name="memWriteSource" id="memWriteSrcMcp" value="mcp" class="mt-0.5 h-3.5 w-3.5" checked>
+            <span>
+              <span class="block text-xs font-medium text-foreground">MCP 写入</span>
+              <span class="block text-[10px] leading-relaxed text-muted-foreground">与 MCP memory_save 同一条路径：写召回 units + 蒸馏账本 + 投影；可设类型 / 主题 / TTL，参与 wiki 编译</span>
+            </span>
+          </label>
+          <label class="flex cursor-pointer items-start gap-2 rounded-lg border border-border p-2.5 hover:bg-muted/40">
+            <input type="radio" name="memWriteSource" id="memWriteSrcManual" value="manual" class="mt-0.5 h-3.5 w-3.5">
+            <span>
+              <span class="block text-xs font-medium text-foreground">手动写入</span>
+              <span class="block text-[10px] leading-relaxed text-muted-foreground">只写召回 units（source=memory），列表类型显示「手动」；不进蒸馏账本、不参与 wiki 编译</span>
+            </span>
+          </label>
+        </div>
+        <div class="mt-2">
+          <textarea id="memWriteContent" rows="4" maxlength="4000" placeholder="要记住的内容（必填）…"
+                    class="w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"></textarea>
+        </div>
+        <div class="mt-2 flex flex-wrap items-end gap-2">
+          <label class="flex flex-col gap-1 text-[10.5px] text-muted-foreground">类型
+            <select id="memWriteType" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="fact">事实</option><option value="decision">决策</option>
+              <option value="lesson">教训</option><option value="preference">偏好</option>
+            </select>
+          </label>
+          <label class="flex flex-col gap-1 text-[10.5px] text-muted-foreground">重要度
+            <select id="memWriteImportance" class="rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+              <option value="normal">normal（0.6）</option><option value="high">high（0.8）</option>
+              <option value="low">low（0.4）</option>
+            </select>
+          </label>
+          <label class="flex flex-col gap-1 text-[10.5px] text-muted-foreground">主题（≤32 字）
+            <input id="memWriteTopic" type="text" maxlength="32" placeholder="可选"
+                   class="w-32 rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground">
+          </label>
+          <label class="flex flex-col gap-1 text-[10.5px] text-muted-foreground">标签（逗号分隔）
+            <input id="memWriteTags" type="text" placeholder="可选"
+                   class="w-32 rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground">
+          </label>
+          <label class="flex flex-col gap-1 text-[10.5px] text-muted-foreground">过期天数（0=永久）
+            <input id="memWriteTtl" type="number" min="0" max="3650" value="0"
+                   class="w-24 rounded-md border border-input bg-background px-2 py-1 text-[11px] text-foreground">
+          </label>
+          <button id="memWriteSubmit" type="button"
+                  class="ml-auto inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90">
+            <i data-lucide="pencil" class="h-3.5 w-3.5"></i>写入记忆
+          </button>
+        </div>
+        <div id="memWriteHint" class="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground"></div>
+        <div id="memWriteOut" class="mt-2 hidden whitespace-pre-wrap rounded-md border border-border bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-foreground"></div>
+      </div>
+    </section>
+    </div><!-- /memPaneWrite -->
+    </div><!-- /viewMemories -->
+
+  <!-- ============ 视图：记忆操作（统一会话 → 记忆操作，四个子页） ============ -->
+  <!-- 2026-12-15：原「记忆报表」顶部的记忆操作块拆成独立子页，一步一页：
+       ① 提取会话 → ② 清洗数据 → ③ 蒸馏记忆 → ④ 写入记忆。
+       每页结构一致：这一步的**数据现状**（卡片 + 分布表）+ **这次动作**（按钮 + 共用输出区）。 -->
+  <div id="viewOps" class="hidden">
+    <div class="px-5 pt-4">
+      <div class="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-2 shadow-sm">
+        <i data-lucide="workflow" class="h-4 w-4 text-primary"></i>
+        <span class="text-xs font-medium text-foreground">记忆操作</span>
+        <span class="text-[11px] text-muted-foreground">数据流水线：提取会话 → 清洗数据 → 蒸馏记忆 → 写入记忆</span>
+        <ol id="opsSteps" class="ml-auto flex flex-wrap items-center gap-1.5 text-[11px]">
+          <li><button type="button" class="ops-step" data-ops-step="ingest"><span class="ops-step-n">1</span>提取会话</button></li>
+          <li class="text-muted-foreground" aria-hidden="true">→</li>
+          <li><button type="button" class="ops-step" data-ops-step="clean"><span class="ops-step-n">2</span>清洗数据</button></li>
+          <li class="text-muted-foreground" aria-hidden="true">→</li>
+          <li><button type="button" class="ops-step" data-ops-step="distill"><span class="ops-step-n">3</span>蒸馏记忆</button></li>
+          <li class="text-muted-foreground" aria-hidden="true">→</li>
+          <li><button type="button" class="ops-step" data-ops-step="push"><span class="ops-step-n">4</span>写入记忆</button></li>
+        </ol>
+      </div>
+    </div>
+
+    <!-- ① 提取会话 -->
+    <div id="opsPaneIngest" class="ops-pane hidden">
+      <section class="grid grid-cols-2 gap-3 px-5 py-4 lg:grid-cols-3">
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">已入库会话</span><i data-lucide="messages-square" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsIngestStored">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">已定位来源</span><i data-lucide="radar" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsIngestLocated">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">上次提取</span><i data-lucide="clock" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-lg font-semibold tnum text-foreground" id="opsIngestLast">—</div>
+        </div>
+      </section>
+      <section class="px-5 pb-4">
+        <div class="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+            <i data-lucide="download" class="h-4 w-4 text-primary"></i>
+            <span class="text-xs font-medium text-foreground">各 Agent 来源</span>
+            <span class="text-[11px] text-muted-foreground">从本地会话文件增量同步到统一采集库</span>
+            <button id="opsIngestRun" class="ml-auto inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
+              <i data-lucide="download" class="h-3.5 w-3.5"></i>提取所选来源
+            </button>
+          </div>
+          <div id="opsIngestWarn" class="hidden border-b border-warning/40 bg-warning-soft px-4 py-2 text-[11px] text-warning"></div>
+          <div class="max-h-[42vh] overflow-y-auto scroll-thin">
+            <table class="zebra w-full text-left text-xs">
+              <thead class="border-b border-border bg-muted/50 text-[11px] text-muted-foreground">
+                <tr>
+                  <th class="w-8 px-3 py-2"><input type="checkbox" id="opsIngestSelectAll" class="h-3.5 w-3.5 accent-primary"></th>
+                  <th class="px-3 py-2">来源</th>
+                  <th class="px-3 py-2">状态</th>
+                  <th class="px-3 py-2 text-right">已入库</th>
+                  <th class="px-3 py-2 text-right">待提取</th>
+                  <th class="px-3 py-2">上次提取</th>
+                </tr>
+              </thead>
+              <tbody id="opsIngestTbody"></tbody>
+            </table>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 border-t border-border px-4 py-2.5 text-[11px] text-muted-foreground">
+            <label class="flex cursor-pointer items-center gap-1.5"><input type="checkbox" id="opsIngestFull" class="h-3.5 w-3.5 accent-primary">整源重扫（忽略会话级增量，重读已入库的会话）</label>
+            <span>「待提取」= 按增量规则估算的新增 / 有更新会话数</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ② 清洗数据 -->
+    <div id="opsPaneClean" class="ops-pane hidden">
+      <section class="grid grid-cols-2 gap-3 px-5 py-4 lg:grid-cols-3">
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">系统注入事件</span><i data-lucide="eraser" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsCleanEvents">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">涉及会话</span><i data-lucide="messages-square" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsCleanConvs">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">上次清洗</span><i data-lucide="clock" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-lg font-semibold tnum text-foreground" id="opsCleanLast">—</div>
+        </div>
+      </section>
+      <section class="px-5 pb-4">
+        <div class="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+            <i data-lucide="eraser" class="h-4 w-4 text-primary"></i>
+            <span class="text-xs font-medium text-foreground">清洗系统注入数据</span>
+            <span class="text-[11px] text-muted-foreground">删除系统注入事件（is_system=1），重建 FTS 与计数</span>
+            <select id="opsCleanSource" class="ml-auto rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+              <option value="">全部来源</option>
+            </select>
+            <button id="opsCleanRun" class="inline-flex items-center gap-1.5 rounded-md border border-error/50 px-3 py-1.5 text-xs font-semibold text-error transition-colors hover:bg-error-soft disabled:opacity-50">
+              <i data-lucide="eraser" class="h-3.5 w-3.5"></i>清洗所选来源
+            </button>
+          </div>
+          <div class="px-4 py-2 text-[11px] text-muted-foreground">清洗<b class="text-foreground">只删 is_system=1</b> 的事件（TodoWrite 提示、system-reminder、运行时上下文等），正常对话不受影响；删除后不可恢复。</div>
+          <div class="max-h-[42vh] overflow-y-auto scroll-thin">
+            <table class="zebra w-full text-left text-xs">
+              <thead class="border-b border-border bg-muted/50 text-[11px] text-muted-foreground">
+                <tr>
+                  <th class="px-3 py-2">来源</th>
+                  <th class="px-3 py-2 text-right">系统注入事件</th>
+                  <th class="px-3 py-2 text-right">涉及会话</th>
+                </tr>
+              </thead>
+              <tbody id="opsCleanTbody"></tbody>
+            </table>
+          </div>
+          <div class="border-t border-border px-4 py-2.5 text-[11px] text-muted-foreground">系统注入事件本来就不会进入记忆索引与 wiki，删掉只是让采集库更干净。</div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ③ 蒸馏记忆 -->
+    <div id="opsPaneDistill" class="ops-pane hidden">
+      <section class="grid grid-cols-2 gap-3 px-5 py-4 lg:grid-cols-3">
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">已蒸馏记忆</span><i data-lucide="sparkles" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsDistillMemories">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">最近蒸馏</span><i data-lucide="clock" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-lg font-semibold tnum text-foreground" id="opsDistillLast">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">蒸馏提示</span><i data-lucide="lightbulb" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-[11px] leading-relaxed text-muted-foreground">幂等：已蒸馏且内容未变的切片自动跳过；重跑可补失败切片。</div>
+        </div>
+      </section>
+      <section class="px-5 pb-4">
+        <div class="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+            <i data-lucide="sparkles" class="h-4 w-4 text-primary"></i>
+            <span class="text-xs font-medium text-foreground">蒸馏记忆</span>
+            <span class="text-[11px] text-muted-foreground">用 LLM 把原始会话提炼成结构化记忆</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 px-4 py-2.5">
+            <label class="text-[11px] text-muted-foreground">来源
+              <select id="opsDistillSource" class="ml-1 rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+                <option value="">全部来源</option>
+              </select>
+            </label>
+            <label class="text-[11px] text-muted-foreground">最多会话数
+              <input id="opsDistillLimit" type="number" min="1" placeholder="全部" class="ml-1 w-20 rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground"><input id="opsDistillDry" type="checkbox" class="h-3.5 w-3.5 accent-primary">只预览（dry-run，不写记忆）</label>
+            <button id="opsDistillRun" class="ml-auto inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
+              <i data-lucide="sparkles" class="h-3.5 w-3.5"></i>开始蒸馏
+            </button>
+          </div>
+          <div class="px-4 pb-2 text-[11px] text-warning">蒸馏会调用 LLM 并产生费用；首次全量可能较多。</div>
+          <div class="max-h-[42vh] overflow-y-auto scroll-thin">
+            <table class="zebra w-full text-left text-xs">
+              <thead class="border-b border-border bg-muted/50 text-[11px] text-muted-foreground">
+                <tr>
+                  <th class="px-3 py-2">来源</th>
+                  <th class="px-3 py-2 text-right">已蒸馏记忆</th>
+                </tr>
+              </thead>
+              <tbody id="opsDistillTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ④ 写入记忆 -->
+    <div id="opsPanePush" class="ops-pane hidden">
+      <section class="grid grid-cols-2 gap-3 px-5 py-4 lg:grid-cols-3">
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">可检索单元</span><i data-lucide="zap" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsPushUnits">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">向量覆盖率</span><i data-lucide="percent" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-2xl font-semibold tnum text-foreground" id="opsPushCoverage">—</div>
+        </div>
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex items-center justify-between"><span class="text-[11px] font-medium text-muted-foreground">上次写入</span><i data-lucide="clock" class="h-4 w-4 text-primary"></i></div>
+          <div class="mt-1 text-lg font-semibold tnum text-foreground" id="opsPushLast">—</div>
+        </div>
+      </section>
+      <section class="px-5 pb-4">
+        <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+          <div class="flex flex-wrap items-center gap-2">
+            <i data-lucide="upload" class="h-4 w-4 text-primary"></i>
+            <span class="text-xs font-medium text-foreground">写入记忆索引</span>
+            <span class="text-[11px] text-muted-foreground">把采集库的会话向量化写入内置记忆索引（增量、幂等）</span>
+            <span id="engineDot" class="ml-auto h-2 w-2 rounded-full bg-muted-foreground"></span>
+            <span id="engineState" class="text-xs text-muted-foreground">检测中…</span>
+            <span id="engineMeta" class="tnum text-[11px] text-muted-foreground"></span>
+          </div>
+          <div class="mt-2.5 flex flex-wrap items-center gap-2">
+            <select id="opsPushSource" class="rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-ring">
+              <option value="">全部来源</option>
+            </select>
+            <button id="opsPushRun" class="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
+              <i data-lucide="upload" class="h-3.5 w-3.5"></i>写入记忆
+            </button>
+            <span class="text-[11px] text-muted-foreground">索引不可用时写入按钮置灰</span>
+          </div>
+          <div id="engineHint" class="mt-2 hidden text-[11px] text-muted-foreground"></div>
+          <div id="opsPushIssues" class="mt-2 hidden text-[11px] text-warning"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 最近一次操作的结果（四个子页共用） -->
+    <section class="px-5 pb-6">
+      <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
+        <div class="flex flex-wrap items-center gap-2">
+          <i data-lucide="terminal" class="h-4 w-4 text-primary"></i>
+          <span class="text-xs font-medium text-foreground">本次操作输出</span>
+          <span id="opsOutName" class="text-[11px] text-muted-foreground"></span>
+          <button id="opsOutClear" class="ml-auto text-[11px] text-muted-foreground hover:text-foreground">清空</button>
+        </div>
+        <pre id="opsOut" class="mt-2 hidden max-h-64 overflow-y-auto rounded-md bg-muted/40 p-2 text-[10.5px] leading-relaxed text-muted-foreground scroll-thin"></pre>
+        <div id="opsOutEmpty" class="mt-2 text-[11px] text-muted-foreground">还没有执行过操作。点上面的按钮开始后，进度和结果会显示在这里（顶部也会出现全局任务条）。</div>
+      </div>
+    </section>
+  </div><!-- /viewOps -->
 
   <!-- ============ 视图：wiki知识库（Tab 3） ============ -->
   <!-- 与「统一会话」零耦合：展示的是**页面产物**（L2 蒸馏 + 外部投喂），不是会话。
        数据以磁盘为准（不查投影表），见 app.py /api/wiki/pages 的说明。 -->
   <div id="viewWiki" class="hidden">
-    <!-- 二级切换：浏览（只读页面）/ 运维（补跑·待更新记忆·触发器·离线批次）/
-         投喂（素材登记：状态·质量·告警·体检 —— 与"转换后的知识页"是两层东西） -->
-    <div class="flex items-center gap-1 border-b border-border px-5 pt-3">
-      <button id="wkTabBrowse" class="wk-subtab active">浏览</button>
-      <button id="wkTabOps" class="wk-subtab">运维</button>
-      <button id="wkTabFeed" class="wk-subtab">投喂</button>
-      <span id="wkOpsBadge" class="ml-2 hidden text-[11px] font-medium text-warning"></span>
-    </div>
+    <!-- 二级切换（浏览 / 运维 / 投喂）已移入左侧导航「知识库」分组 -->
     <div id="wikiBrowsePane">
     <section class="px-5 pt-4">
       <div class="rounded-xl border border-border bg-card p-3 shadow-sm">
@@ -636,6 +1038,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
           <button id="opsRefreshBtn" class="wk-act">刷新</button>
           <button id="opsUpdateBtn" class="wk-act-primary">增量更新</button>
           <button id="opsTriggerBtn" class="wk-act">手动触发检测</button>
+          <button id="opsStopWikiBtn" class="wk-act hidden">请求停止更新</button>
         </div>
         <div id="opsHealth" class="mt-3 grid grid-cols-2 gap-2 text-xs lg:grid-cols-4"></div>
         <!-- 任务进行中：明确"数据是更新前快照"，否则会误读成「L2 还落后」 -->
@@ -853,7 +1256,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
             <div class="flex items-center gap-2 border-b border-border px-3 py-2">
               <button id="feedBack" class="wk-act">返回列表</button>
               <span id="feedDetailTitle" class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"></span>
-              <button id="feedOpenKbBtn" class="wk-act hidden">在浏览中打开</button>
+    <a id="feedOpenKbBtn" class="wk-act hidden" target="_blank" rel="noopener noreferrer" title="在新标签页打开该知识页">在浏览中打开</a>
               <button id="feedRetryBtn" class="wk-act">重转</button>
               <button id="feedRetractBtn" class="wk-act">撤下</button>
               <button id="feedDeleteBtn" class="wk-act-danger">删除</button>
@@ -877,10 +1280,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     </div><!-- /wikiFeedPane -->
   </div><!-- /viewWiki -->
 
-<!-- ============ 设置（统一配置只读视图） ============
-     为什么只读：写 yaml 会丢注释（`yaml.safe_dump` 整篇重写），而本项目的注释
-     正是"为什么这么配、改了会怎样"的载体。要写就得做文本级定点替换，
-     风险与收益不成比例 —— 面板负责**看懂**（值 + 注释 + 生效覆盖），改仍走编辑器。 -->
+<!-- ============ 设置（统一配置视图） ============
+     可编辑走 `PUT /api/config` 的**文本级定点替换**：只改该行"值"那一段，
+     注释 / 键顺序 / 缩进不动；密钥与结构值等只读键由服务端白名单拒绝。 -->
 <div id="viewSettings" class="hidden">
   <section class="px-5 py-4">
     <div class="rounded-xl border border-border bg-card p-3.5 shadow-sm">
@@ -907,9 +1309,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         <div id="cfgDriftBody" class="mt-2 hidden max-h-80 overflow-y-auto scroll-thin"></div>
       </div>
       <div class="mt-2 text-[11px] leading-relaxed text-muted-foreground">
-        本页<b>只读</b>：直接改 <span class="font-mono">agentmemhub.yaml</span> 后点「重新读取」。
-        优先级：环境变量 &gt; 配置文件 &gt; 内置默认值。面板不写配置是有意为之 ——
-        程序整篇重写 yaml 会把注释（"为什么这么配"）一起冲掉。
+        点带「可编辑」标记的值即可直接修改；保存只替换该行值段，注释 / 键顺序 / 缩进不变，
+        写前自动备份 <span class="font-mono">.bak</span>。
+        优先级：环境变量 &gt; 配置文件 &gt; 内置默认值；保存后面板立即生效，MCP / wiki 批次需重启。
       </div>
     </div>
   </section>
@@ -919,6 +1321,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     </div>
   </section>
 </div><!-- /viewSettings -->
+</div><!-- /mainCol -->
 </div><!-- /app -->
 
 <!-- Detail Drawer -->
@@ -933,10 +1336,11 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         <span id="drawerModel" class="inline-flex items-center gap-1"><i data-lucide="cpu" class="h-3 w-3"></i>—</span>
         <span id="drawerCwd" class="inline-flex items-center gap-1 max-w-[60%] truncate" title=""><i data-lucide="folder" class="h-3 w-3"></i>—</span>
         <span id="drawerEvtCount" class="tnum"></span>
-        <button id="drawerToMemBtn" class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
-                title="切到记忆报表并筛选该会话总结出的记忆">
+        <a id="drawerToMemBtn" href="#/memories" target="_blank" rel="noopener noreferrer"
+           class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+           title="在新标签页打开：该会话总结出的记忆（记忆报表）">
           <i data-lucide="brain" class="h-3 w-3 text-primary"></i>该会话记忆
-        </button>
+        </a>
       </div>
     </div>
     <button id="drawerClose" class="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-muted"><i data-lucide="x" class="h-4 w-4"></i></button>
@@ -1044,8 +1448,6 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   .text-info{color:var(--state-info);} .bg-info-soft{background-color:color-mix(in srgb,var(--state-info) 12%,transparent);}
   .ev-gap { text-align:center; font-size:10.5px; color:var(--as-muted-foreground); display:flex; align-items:center; gap:8px; }
   .ev-gap::before,.ev-gap::after { content:""; flex:1; height:1px; background:var(--as-border); }
-  /* 标签页（统一会话 / 记忆报表） */
-  .tab-btn.active { border-color: var(--as-primary); color: var(--as-primary); }
   /* 记忆报表筛选 chips（点击即筛，无需「应用」） */
   .mchip { display:inline-flex; align-items:center; gap:3px; padding:1px 7px; border-radius:9999px;
            font-size:10px; font-weight:600; line-height:1.5; cursor:pointer; user-select:none;
@@ -1136,6 +1538,79 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     background: color-mix(in srgb, var(--as-primary) 55%, transparent); }
   table.wk-fixed { table-layout: fixed; }
   table.wk-fixed td, table.wk-fixed th { overflow: hidden; }
+
+  /* ---- 左侧可折叠层级导航（2026-12-15 改版：顶部四标签 → 左侧分组菜单）----
+     三种形态：宽屏展开（默认）/ 宽屏折叠为图标栏（#app.side-rail）/ 窄屏临时抽屉（#app.side-open）。
+     折叠状态与分组展开状态由 JS 存 localStorage（navApply/navToggleGroup）。 */
+  .side-nav { flex: none; width: 220px; display: flex; flex-direction: column;
+              border-right: 1px solid var(--as-border); background: var(--as-card);
+              position: sticky; top: 0; height: 100vh; overflow-y: auto; z-index: 40; }
+  .side-head { display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px; }
+  .side-brand { min-width: 0; }
+  .side-menu { display: flex; flex-direction: column; gap: 6px; padding: 4px 8px 0; flex: 1; }
+  .side-group-btn { display: flex; align-items: center; width: 100%; padding: 6px 8px;
+                    font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+                    color: var(--as-muted-foreground); border-radius: 6px; }
+  .side-group-btn:hover { color: var(--as-foreground); }
+  .side-caret { margin-left: auto; transition: transform .15s; }
+  .side-group.collapsed .side-caret { transform: rotate(-90deg); }
+  .side-group.collapsed .side-items { display: none; }
+  .side-items { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+  .side-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px;
+               border-radius: 7px; font-size: 12.5px; color: var(--as-foreground);
+               border: 1px solid transparent; text-align: left; cursor: pointer; }
+  .side-item:hover { background: color-mix(in srgb, var(--as-foreground) 6%, transparent); }
+  .side-item.active { background: color-mix(in srgb, var(--as-primary) 12%, transparent);
+                      color: var(--as-primary); font-weight: 600; }
+  .side-badge { margin-left: auto; border-radius: 4px; padding: 0 4px; font-size: 10px;
+                font-weight: 600; background: var(--as-muted); color: var(--as-muted-foreground); }
+  .side-badge:empty { display: none; }
+  .side-item.active .side-badge { color: var(--as-primary); }
+  .side-badge-warn { color: var(--warning, #b45309); }
+  .side-foot { padding: 8px; border-top: 1px solid var(--as-border); margin-top: 8px; }
+  .side-collapse { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px;
+                   border-radius: 6px; font-size: 11px; color: var(--as-muted-foreground); cursor: pointer; }
+  .side-collapse:hover { color: var(--as-foreground); background: color-mix(in srgb, var(--as-foreground) 5%, transparent); }
+  .side-scrim { display: none; }
+  .side-menu-btn { display: none; align-items: center; justify-content: center; width: 30px; height: 30px;
+                   border-radius: 6px; border: 1px solid var(--as-border); color: var(--as-foreground); }
+  @media (min-width: 901px) {
+    #app.side-rail .side-nav { width: 58px; }
+    #app.side-rail .side-brand,
+    #app.side-rail .side-label,
+    #app.side-rail .side-caret,
+    #app.side-rail .side-group-btn { display: none; }
+    #app.side-rail .side-head { justify-content: center; padding: 14px 6px 10px; }
+    #app.side-rail .side-item { justify-content: center; padding: 8px 0; }
+    #app.side-rail .side-group.collapsed .side-items { display: flex; }
+    #app.side-rail .side-badge { display: none; }
+    #app.side-rail .side-collapse { justify-content: center; }
+  }
+  @media (max-width: 900px) {
+    .side-nav { position: fixed; left: 0; top: 0; bottom: 0; width: 240px;
+                transform: translateX(-105%); transition: transform .18s ease;
+                box-shadow: var(--as-shadow-lg); z-index: 50; }
+    #app.side-open .side-nav { transform: none; }
+    #app.side-open .side-scrim { display: block; position: fixed; inset: 0; z-index: 45; background: rgba(0,0,0,.35); }
+    .side-menu-btn { display: inline-flex; }
+    .side-collapse { display: none; }
+  }
+
+  /* ---- 「统一会话」二级分组 + 记忆操作步骤条（2026-12-15）---- */
+  .side-group-btn-sub { padding: 6px 8px; font-size: 11.5px; font-weight: 600; letter-spacing: 0;
+                        color: var(--as-foreground); gap: 8px; }
+  .side-subitems { margin-left: 10px; padding-left: 8px; border-left: 1px dashed var(--as-border); }
+  .side-subitem { padding: 6px 10px; font-size: 12px; }
+  #app.side-rail .side-subitems { margin-left: 0; padding-left: 0; border-left: 0; }
+  .ops-step { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+              border: 1px solid var(--as-border); color: var(--as-muted-foreground); font-weight: 600; cursor: pointer; }
+  .ops-step:hover { color: var(--as-foreground); }
+  .ops-step.active { border-color: var(--as-primary); color: var(--as-primary);
+                     background: color-mix(in srgb, var(--as-primary) 12%, transparent); }
+  .ops-step-n { display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 999px;
+                font-size: 10px; background: var(--as-muted); color: var(--as-muted-foreground); }
+  .ops-step.active .ops-step-n { background: var(--as-primary); color: #fff; }
+
 </style>
 
 <!-- ============ LOGIC（v2: 数据全部来自本机 API，事件按需加载）============ -->
@@ -1146,7 +1621,14 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   const $$ = (s,r=document)=>[...r.querySelectorAll(s)];
   const el = (t,c,html)=>{ const e=document.createElement(t); if(c) e.className=c; if(html!=null) e.innerHTML=html; return e; };
   const fmtNum = n=> (n||0).toLocaleString('en-US');
-  const esc = s=> (s==null?'':String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'));
+  // ⚠️ 必须转义引号：这个函数被用在**属性内插值**上（`title="${esc(x)}"`、
+  // `value="${esc(x)}"`、`data-source="${esc(x)}"` 等十余处），只转 `& < >`
+  // 时内容里一个 `"` 就能闭合属性并注入事件处理器。数据源包括会话标题
+  // （用户说的第一句话）与蒸馏记忆正文（LLM 从对话提炼）—— 而面板与脚本
+  // **同源**，`_same_site_guard` 拦不住它，能直接调删除/回滚类接口。
+  // 文本位置多转义这两个字符无副作用（`&quot;` 仍渲染成 `"`）。
+  const esc = s=> (s==null?'':String(s).replace(/[&<>"']/g,
+    c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])));
   const fmtTime = ts=>{ if(!ts) return '—'; const d=new Date(ts*1000); const p=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
   const relTime = ts=>{ if(!ts) return '—'; const diff=Date.now()/1000-ts; if(diff<60)return Math.max(1,Math.round(diff))+'秒前'; if(diff<3600)return Math.round(diff/60)+'分钟前'; if(diff<86400)return Math.round(diff/3600)+'小时前'; if(diff<2592000)return Math.round(diff/86400)+'天前'; return fmtTime(ts).slice(0,10); };
   // 检测系统注入消息（某些 Agent 把系统指令存为 role='user'/'assistant'，需区别渲染）
@@ -1177,11 +1659,11 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   let page=1, pageSize=20;
   let activeRoles=new Set(['__all__']);  // 多选角色筛选：'__all__'=全选；空集也=全选
   let selectedKeys=new Set();          // 勾选集：key = source + '\u241F' + id（数据库主键）
-  let trendChart=null, pieChart=null;
   let curConv=null, curEvts=[], curTotal=0, curPage=1, curPages=1, curLim=100;  // 抽屉分页状态
+  let curTurnKey='';                   // 当前抽屉定位的轮次锚（写进 URL 的 hash，供深链/新标签页）
   let reqSeq=0;                        // 筛选请求竞态保护
   // ---- 标签页与记忆报表状态（P3：统一会话 / 记忆报表）----
-  let curTab='convs';                  // 'convs' | 'memories'
+  let curTab='convs';                  // 'convs' | 'ops' | 'memories' | 'wiki' | 'settings'
   const MEM_STATUS_KEYS = ['new','similar','merged','duplicate'];
   const MEMF = {                       // 记忆报表筛选（下拉/ chips 即时生效）
     source:new Set(), type:new Set(), conf:new Set(),
@@ -1189,8 +1671,15 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     srcNone:false,                          // 来源「全不选」→ 空结果（所见即所选）
     q:'', sort:'time', sortDir:-1,             // 表头排序：字段 + 方向（-1 降序 / 1 升序）
     sessionUid:null, conversationId:null, convLabel:'',
+    // 含已过期（TTL 到期）记忆：默认**不含** —— 报表默认口径与召回面一致
+    // （过期条目已退出召回与 wiki 编译输入）。勾上才显示，用于取消/续期。
+    includeExpired:false,
     page:1, pageSize:20, expanded:new Set(), seq:0,
+    allTotal:0,                            // 不受筛选影响的总数（侧栏徽章用：筛选后徽章不应被改小）
   };
+  // 记忆报表二级子页（2026-12-15）：list=记忆列表（默认）/ search=检索记忆 / write=写入记忆 / health=记忆库健康 / lifecycle=生命周期
+  const MEMS = { sub:'list' };
+  const MEMS_SUBS = ['list','search','write','health','lifecycle'];
   const MEM_STATUS_LABELS = [['new','新型'],['similar','相似'],
                              ['merged','已合并'],['duplicate','重复']];
   const MEM_TYPES = [['decision','决策'],['fact','事实'],['preference','偏好'],
@@ -1233,17 +1722,15 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     buildFilters();
     updateStatsHead(D.meta);
     bindStaticEvents();
-    renderStats(); renderCharts(); renderTable();
-    bindTrendDrag();
+    navInit();                          // 左侧导航：分组折叠状态 + 顶部面包屑
+    renderTable();
     updateSummary();
     initMemTab();                       // 记忆报表页：索引状态 + 筛选 chips + 事件 + 首次加载
     // **刷新页面后要能接上"正在跑的任务"**：否则用户刷新一次就再也看不到进度
     // （进度条只在 adminSubmit 后才开始轮询；2026-10-18 实测反馈）。
     // 没有运行中的任务时 adminPoll 会立刻返回，无副作用。
     adminPoll();
-    switchTab(location.hash==='#wiki' ? 'wiki'
-              : (location.hash==='#settings' ? 'settings'
-              : (location.hash==='#memories' ? 'memories' : 'convs')));
+    applyRoute();                       // 地址栏深链：按 location.hash 恢复页面（旧 #wiki/#memories/... 也认）
     reicons();
     return true;
   }
@@ -1251,11 +1738,13 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   // ---- 记忆报表页（内置 agentmemhub.rag：无独立服务、无启停）----
   function initMemTab(){
     buildMemFilters();                  // 状态下拉 + 来源下拉（含 MCP）+ 类型/置信 chips
+    engineHydrateFilters();             // 检索记忆子页：来源下拉（wiki + 记忆来源，含 MCP / 手动写入）
+    memWriteSyncSource();               // 写入记忆子页：按写入方式启用/禁用字段
     bindMemEvents();                    // 事件绑定 + 索引状态轮询（含按钮置灰）
     bindHealthEvents();                 // 健康卡片：刷新 / 回收滞留投影
+    bindLifecycleEvents();              // 生命周期卡片：归档 / 恢复 / 冲突处置
     $('#memTimelineBtn').onclick = () => openMemTimeline();   // 记忆时间线浮层
-    loadMemories().catch(()=>{});       // 首次加载记忆列表
-    loadHealth().catch(()=>{});         // 首次采集一致性指标
+    loadMemories().catch(()=>{});       // 首屏只拉记忆列表（也回填侧栏 #tabMemCount）；其余子页进页才加载
   }
   function renderEngineStatus(s){
     const dot = $('#engineDot'), state = $('#engineState'),
@@ -1346,6 +1835,199 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       finally{ btn.disabled = false; }
     };
   }
+  // ---- 记忆生命周期（M3）----------------------------------------------
+  // "归档 = 召回层 manual_value=0 + wiki 层 wiki_ignore_at、双投影一起锁"
+  // 这套语义封在后端 lifecycle.py；前端只做展示 + 二次确认，不重算口径。
+  const LIFECYCLE = { candidates: [], conflicts: [], archived: [],
+                      summary: {}, selected: new Set(), archivedOpen: false,
+                      busy: false };
+
+  function lifecycleChip(label, n, tone){
+    const map = { warn:'bg-amber-500/15 text-amber-700',
+                  ok:'bg-emerald-500/15 text-emerald-700',
+                  mute:'bg-muted text-muted-foreground' };
+    return `<span class="rounded px-1.5 py-0.5 font-semibold ${map[tone]||map.mute}">${esc(label)} ${n}</span>`;
+  }
+  function lifecycleAge(ts){
+    if(!ts) return '—';
+    const d = Math.floor((Date.now()/1000 - ts)/86400);
+    return d >= 0 ? `${d} 天` : '—';
+  }
+  function syncLifecycleArchiveBtn(){
+    const n = LIFECYCLE.selected.size, btn = $('#lifecycleArchiveBtn'),
+          lab = $('#lifecycleArchiveBtnLabel');
+    if(!btn) return;
+    btn.disabled = (n === 0) || LIFECYCLE.busy;
+    if(lab) lab.textContent = n ? `归档所选（${n}）` : '归档所选';
+  }
+  async function loadLifecycle(){
+    try{
+      const [rs, rc, ra, rsum] = await Promise.all([
+        fetchWithTimeout('/api/lifecycle/stale?days=90&limit=200', {}, 30000),
+        fetchWithTimeout('/api/lifecycle/conflicts?status=open&limit=20', {}, 30000),
+        fetchWithTimeout('/api/lifecycle/archived?limit=200', {}, 30000),
+        fetchWithTimeout('/api/lifecycle/summary?days=90', {}, 30000),
+      ]);
+      const ds = await rs.json().catch(()=>({}));
+      const dc = await rc.json().catch(()=>({}));
+      const da = await ra.json().catch(()=>({}));
+      const dsum = await rsum.json().catch(()=>({}));
+      if(!rs.ok){ toast(typeof ds.detail==='string' ? ds.detail : '生命周期加载失败'); return; }
+      LIFECYCLE.candidates = ds.items || [];
+      LIFECYCLE.conflicts = dc.items || [];
+      LIFECYCLE.archived = da.items || [];
+      LIFECYCLE.summary = dsum || {};
+      LIFECYCLE.selected.clear();
+      renderLifecycle();
+    }catch(e){ toast('生命周期加载失败：'+(e.message||e)); }
+  }
+  function renderLifecycle(){
+    const s = LIFECYCLE.summary || {};
+    const nCand = (s.candidates != null) ? s.candidates : LIFECYCLE.candidates.length;
+    const nOpen = (s.conflicts_by_status && s.conflicts_by_status.open != null)
+                  ? s.conflicts_by_status.open : LIFECYCLE.conflicts.length;
+    const nArch = (s.archived != null) ? s.archived : LIFECYCLE.archived.length;
+    $('#lifecycleChips').innerHTML =
+      lifecycleChip('候选', nCand, nCand ? 'warn' : 'mute')
+      + lifecycleChip('已归档', nArch, 'mute')
+      + lifecycleChip('冲突待处置', nOpen, nOpen ? 'warn' : 'ok');
+
+    // 候选：tier 只有两层（conflict_old / never_hit），见 memory-lifecycle §12.3
+    $('#lifecycleCandidates').innerHTML = LIFECYCLE.candidates.map(c=>{
+      const tier = c.tier === 'conflict_old'
+        ? '<span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">有未处置冲突</span>'
+        : '<span class="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">从未命中</span>';
+      return `<div class="flex items-start gap-2 rounded-md border border-border/60 px-2 py-1.5 hover:bg-muted/40">
+        <input type="checkbox" class="lifecycle-pick mt-0.5" data-id="${c.id}" aria-label="选择记忆 ${c.id}">
+        ${tier}
+        <span class="min-w-0 flex-1 text-[11px] text-foreground">${esc((c.text||'').slice(0,140))}</span>
+        <span class="shrink-0 text-[10px] text-muted-foreground tnum">${lifecycleAge(c.time)}</span>
+        <button class="lifecycle-archive-one shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted" data-id="${c.id}">归档</button>
+      </div>`;
+    }).join('');
+    $('#lifecycleEmpty').classList.toggle('hidden', LIFECYCLE.candidates.length > 0);
+
+    // 冲突队列：两侧对照 + 规则证据 + 三个可逆处置
+    $('#lifecycleConflicts').innerHTML = LIFECYCLE.conflicts.map(c=>{
+      const sim = (c.similarity != null) ? Number(c.similarity).toFixed(2) : '—';
+      return `<div class="rounded-md border border-border/60 px-2 py-1.5">
+        <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+          <span class="rounded bg-muted px-1.5 py-0.5 tnum">#${c.id}</span>
+          <span>${esc(c.kind || '')}</span>
+          <span>规则 ${esc(c.rule_hit || '—')}</span>
+          <span class="tnum">相似 ${sim}</span>
+        </div>
+        <div class="mt-1 grid gap-1 sm:grid-cols-2">
+          <div class="text-[11px] text-foreground"><span class="text-muted-foreground">新：</span>${esc((c.new_text||'').slice(0,90))}</div>
+          <div class="text-[11px] text-foreground"><span class="text-muted-foreground">旧：</span>${esc((c.old_text||'').slice(0,90))}</div>
+        </div>
+        <div class="mt-1.5 flex flex-wrap gap-1.5">
+          <button class="lifecycle-resolve rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted" data-id="${c.id}" data-action="superseded">归档旧方</button>
+          <button class="lifecycle-resolve rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted" data-id="${c.id}" data-action="kept_both">都保留</button>
+          <button class="lifecycle-resolve rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted" data-id="${c.id}" data-action="dismissed">误报</button>
+        </div>
+      </div>`;
+    }).join('');
+    $('#lifecycleConflictCount').textContent = LIFECYCLE.conflicts.length;
+    $('#lifecycleConflictEmpty').classList.toggle('hidden', LIFECYCLE.conflicts.length > 0);
+
+    // 已归档（双投影已由后端去重）
+    $('#lifecycleArchived').innerHTML = LIFECYCLE.archived.map(a=>`
+      <div class="flex items-start gap-2 rounded-md border border-border/60 px-2 py-1.5">
+        <span class="min-w-0 flex-1 text-[11px] text-foreground">${esc((a.text||'').slice(0,120))}</span>
+        <span class="shrink-0 text-[10px] text-muted-foreground tnum">#${a.id}</span>
+        <button class="lifecycle-restore shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] hover:bg-muted" data-id="${a.id}">恢复</button>
+      </div>`).join('');
+    $('#lifecycleArchivedCount').textContent = LIFECYCLE.archived.length;
+    syncLifecycleArchiveBtn();
+  }
+  function bindLifecycleEvents(){
+    $('#lifecycleRefreshBtn').onclick = ()=>loadLifecycle();
+    $('#lifecycleArchivedToggle').onclick = ()=>{
+      LIFECYCLE.archivedOpen = !LIFECYCLE.archivedOpen;
+      $('#lifecycleArchived').classList.toggle('hidden', !LIFECYCLE.archivedOpen);
+    };
+    $('#lifecycleArchiveBtn').onclick = ()=>lifecycleArchive([...LIFECYCLE.selected]);
+    $('#lifecycleCandidates').addEventListener('change', ev=>{
+      const cb = ev.target.closest('.lifecycle-pick'); if(!cb) return;
+      const id = Number(cb.dataset.id);
+      if(cb.checked) LIFECYCLE.selected.add(id); else LIFECYCLE.selected.delete(id);
+      syncLifecycleArchiveBtn();
+    });
+    $('#lifecycleCandidates').addEventListener('click', ev=>{
+      const b = ev.target.closest('.lifecycle-archive-one'); if(!b) return;
+      lifecycleArchive([Number(b.dataset.id)]);
+    });
+    $('#lifecycleConflicts').addEventListener('click', ev=>{
+      const b = ev.target.closest('.lifecycle-resolve'); if(!b) return;
+      lifecycleResolve(Number(b.dataset.id), b.dataset.action);
+    });
+    $('#lifecycleArchived').addEventListener('click', ev=>{
+      const b = ev.target.closest('.lifecycle-restore'); if(!b) return;
+      lifecycleRestore([Number(b.dataset.id)]);
+    });
+  }
+  // 三个动作都要二次确认：归档/恢复会改变 wiki 基线（下次增量重编受影响页面），
+  // 而重编要花钱 —— 文案里必须写清，别让用户以为点了就完事。
+  async function lifecycleArchive(ids){
+    if(!ids.length || LIFECYCLE.busy) return;
+    if(!confirm(`归档 ${ids.length} 条记忆？\n\n`
+      + '· 撤出召回面，并标记为不进 wiki（两层都退场，都可逆）\n'
+      + '· 下次 wiki 增量更新会重编受影响页面（本操作不自动触发）\n'
+      + '· 之后可在「已归档」里恢复')) return;
+    LIFECYCLE.busy = true; syncLifecycleArchiveBtn();
+    try{
+      const r = await fetchWithTimeout('/api/lifecycle/archive',
+        {method:'POST', headers:{'Content-Type':'application/json'},
+         body: JSON.stringify({ids, reason:'面板归档'})}, 60000);
+      const d = await r.json().catch(()=>({}));
+      if(!r.ok){ toast(typeof d.detail==='string' ? d.detail : '归档失败'); return; }
+      const ok = (d.changed||[]).length, sk = (d.skipped||[]).length,
+            er = (d.errors||[]).length;
+      toast(`已归档 ${ok} 条` + (sk?`，跳过 ${sk} 条`:'') + (er?`，失败 ${er} 条`:''));
+      await loadLifecycle();
+    }catch(e){ toast('归档失败：'+(e.message||e)); }
+    finally{ LIFECYCLE.busy = false; syncLifecycleArchiveBtn(); }
+  }
+  async function lifecycleRestore(ids){
+    if(!ids.length || LIFECYCLE.busy) return;
+    if(!confirm(`恢复 ${ids.length} 条记忆？\n\n`
+      + '· 重新进召回面与 wiki 编译输入\n'
+      + '· 下次 wiki 增量会把它当新增输入重编受影响页面')) return;
+    LIFECYCLE.busy = true;
+    try{
+      const r = await fetchWithTimeout('/api/lifecycle/restore',
+        {method:'POST', headers:{'Content-Type':'application/json'},
+         body: JSON.stringify({ids})}, 60000);
+      const d = await r.json().catch(()=>({}));
+      if(!r.ok){ toast(typeof d.detail==='string' ? d.detail : '恢复失败'); return; }
+      toast(`已恢复 ${(d.changed||[]).length} 条`);
+      await loadLifecycle();
+    }catch(e){ toast('恢复失败：'+(e.message||e)); }
+    finally{ LIFECYCLE.busy = false; }
+  }
+  async function lifecycleResolve(cid, action){
+    if(!cid || LIFECYCLE.busy) return;
+    const label = action==='superseded' ? '归档旧方（旧结论退场，可恢复）'
+                : action==='kept_both'  ? '两者都保留（仅标记已确认）'
+                :                         '标记为误报（不再重复提示）';
+    if(!confirm(`处置冲突 #${cid}：${label}？\n\n`
+      + (action==='superseded'
+          ? '旧方会被归档：撤出召回面 + 不进 wiki（可恢复）；\n'
+            + '下次 wiki 增量会重编受影响页面。' : ''))) return;
+    LIFECYCLE.busy = true;
+    try{
+      const r = await fetchWithTimeout(`/api/lifecycle/conflicts/${cid}/resolve`,
+        {method:'POST', headers:{'Content-Type':'application/json'},
+         body: JSON.stringify({action, reason:'面板处置'})}, 60000);
+      const d = await r.json().catch(()=>({}));
+      if(!r.ok){ toast(typeof d.detail==='string' ? d.detail : '处置失败'); return; }
+      toast(d.changed ? `已处置冲突 #${cid}` : (d.note || '该冲突已处置过'));
+      await loadLifecycle();
+    }catch(e){ toast('处置失败：'+(e.message||e)); }
+    finally{ LIFECYCLE.busy = false; }
+  }
+
   // ⭐ 加权（两态：加权 1.0 ↔ 取消）。锁定值优先于自动聚合且不随时间衰减。
   // 成功后只改本地对象并重建 DOM——不重拉列表（不闪、不丢滚动与筛选位置）。
   async function setWeight(unitRef, value, rowKey){
@@ -1387,57 +2069,141 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     }catch(e){ toast('打分失败：'+(e.message||e)); }
     finally{ memOpBusy=false; renderMemTable(); }
   }
+  // ---- 检索记忆（#/memories/search，2026-12-15）：语义命中 → 结果层筛选（层级 / 来源 / 性质）→ 列表展示 ----
+  const ENG = { q:'', kind:'', source:'', origin:'', top:20, seq:0, matched:0, ran:false };
+  function engineHydrateFilters(){
+    const sel = $('#engineSource'); if(!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部来源</option>'
+      + '<option value="wiki">知识库页面（wiki）</option>'
+      + memSourceOptions().map(o=>`<option value="${esc(o.v)}">${esc(o.label||o.v)}</option>`).join('');
+    if(cur) sel.value = cur;
+  }
+  function engineReadFilters(){
+    ENG.kind = ($('#engineKind')||{}).value || '';
+    ENG.source = ($('#engineSource')||{}).value || '';
+    ENG.origin = ($('#engineOrigin')||{}).value || '';
+    ENG.top = Number(($('#engineTop')||{}).value || 20) || 20;
+  }
+  function engineHitHref(h){
+    if(h.kind === 'page') return h.wikiPath ? wikiPageHref(h.wikiPath) : '';
+    if(h.kind === 'memory') return '';   // 原子记忆无原始会话可跳（与列表一致）
+    return (h.source && h.conversationId) ? convHref(h.source, h.conversationId, h.turnKey||'') : '';
+  }
   async function engineSearch(q){
+    q = (q==null ? '' : String(q)).trim();
+    if(!q){ toast('请输入检索词'); return; }
     const box = $('#engineHits');
+    engineHydrateFilters();
+    engineReadFilters();
+    ENG.q = q;
+    const mySeq = ++ENG.seq;                  // 竞态保护：快速连搜只认最后一次
     box.classList.remove('hidden');           // 结果容器随检索展开（改造时曾漏掉，导致有结果看不见）
     box.innerHTML = '<div class="py-2 text-center text-[11px] text-muted-foreground">检索中…</div>';
+    const meta = $('#engineMeta'); if(meta) meta.textContent = '检索中…';
     try{
-      const r = await fetch('/api/engine/search?q='+encodeURIComponent(q));
+      const p = new URLSearchParams({q, top:String(ENG.top)});
+      if(ENG.kind) p.set('kind', ENG.kind);
+      if(ENG.source) p.set('source', ENG.source);
+      if(ENG.origin) p.set('origin', ENG.origin);
+      const r = await fetchWithTimeout('/api/engine/search?'+p.toString(), {}, 30000);
       if(r.status===503) throw new Error('记忆索引不可用');
       if(!r.ok) throw new Error('HTTP '+r.status);
       const d = await r.json();
+      if(mySeq !== ENG.seq) return;
       const hits = d.hits||[];
-      if(!hits.length){ box.innerHTML = '<div class="py-2 text-center text-[11px] text-muted-foreground">无命中</div>'; return; }
-      box.innerHTML = hits.map((h,i)=>{
-        const sn = esc((h.snippet||'').slice(0,180));
+      ENG.matched = (d.matched!=null ? d.matched : hits.length);
+      ENG.ran = true;
+      if(!hits.length){
+        box.innerHTML = '<div class="py-2 text-center text-[11px] text-muted-foreground">无命中</div>';
+        if(meta) meta.textContent = '没有命中；试试换个说法或放宽筛选条件';
+        return;
+      }
+      if(meta) meta.textContent = `命中 ${ENG.matched} 条（按相关度排序，显示前 ${hits.length} 条）`;
+      const KIND_LABEL = {page:'知识页', memory:'记忆', message:'消息'};
+      const KIND_COLOR = {page:'#0EA5E9', memory:'#8B5CF6', message:'#64748B'};
+      const rows = hits.map((h,i)=>{
+        const kd = h.kind || 'message';
+        const kc = KIND_COLOR[kd] || '#64748B';
+        const sn = esc((h.snippet||'').slice(0,220));
         const score = (typeof h.score==='number') ? h.score.toFixed(2) : '';
-        const atomic = h.atomic || !h.conversationId;
-        const srcChip = h.source
-          ? `<span class="rounded px-1 text-[10px]" style="background:${(SRC_COLOR()[h.source]||'#64748B')}1f;color:${SRC_COLOR()[h.source]||'#64748B'}">${esc(h.source)}</span>` : '';
-        const loc = atomic
-          ? '<span class="rounded bg-muted px-1 text-[10px] text-muted-foreground">原子记忆</span>'
-          : srcChip;
-        const title = atomic ? '' : esc((h.title||h.conversationId||'').slice(0,42));
-        const clickable = !atomic;
-        return `<div class="mem-hit rounded-md border border-border bg-background px-2.5 py-1.5 text-xs ${clickable?'cursor-pointer hover:bg-muted/50 transition-colors':''}"
-                     data-hit-idx="${i}" title="${clickable?'点击打开该会话并定位到这一轮':'原子记忆（无对应会话）'}">
-          <div class="flex items-center gap-1.5">
-            ${loc}
+        const title = esc((h.title||h.conversationId||h.wikiPath||'').slice(0,48));
+        const href = engineHitHref(h);
+        const body = `<div class="flex flex-wrap items-center gap-1.5">
+            <span class="inline-block rounded px-1 text-[10px]" style="background:${kc}1f;color:${kc}">${KIND_LABEL[kd]||esc(kd)}</span>
+            ${h.source ? srcTag(h.source) : ''}
+            <span class="rounded bg-muted px-1 text-[10px] text-muted-foreground">${h.origin==='external'?'外部投喂':'自有沉淀'}</span>
             <span class="tnum text-[10px] text-muted-foreground">#${i+1}</span>
             <span class="truncate text-[10px] text-muted-foreground">${title}</span>
             <span class="ml-auto shrink-0 tnum text-[10px] text-muted-foreground">${score}</span>
-            ${clickable?'<i data-lucide="arrow-up-right" class="h-3 w-3 shrink-0 text-muted-foreground"></i>':''}
+            ${href?'<i data-lucide="arrow-up-right" class="h-3 w-3 shrink-0 text-muted-foreground"></i>':''}
           </div>
-          <div class="mt-0.5 leading-relaxed text-foreground">${sn}</div>
-        </div>`;
+          <div class="mt-0.5 leading-relaxed text-foreground">${sn}</div>`;
+        return `<tr class="border-b border-border/60 align-top hover:bg-muted/40">
+          <td class="px-3 py-2">${href
+            ? `<a href="${href}" target="_blank" rel="noopener noreferrer" class="block text-foreground hover:underline" title="在新标签页打开命中位置">` + body + `</a>`
+            : `<div class="block" title="原子记忆（无原始会话可跳）">` + body + `</div>`}</td>
+        </tr>`;
       }).join('');
-      // 点击命中项 → 打开对应会话抽屉并定位到该轮次
-      box.querySelectorAll('.mem-hit').forEach(elm=>{
-        const h = hits[+elm.dataset.hitIdx];
-        if(h && h.conversationId){
-          elm.onclick = ()=>openHitConversation(h);
-        }
-      });
+      box.innerHTML = `<table class="zebra w-full text-left text-xs">
+        <thead><tr class="border-b border-border text-[10.5px] text-muted-foreground">
+          <th class="px-3 py-2 font-medium">层级 · 命中内容（按相关度排序）</th>
+        </tr></thead><tbody>${rows}</tbody></table>`;
+      // 命中项是真实的 <a target=_blank>：中键 / Ctrl+点击 / 右键"新标签页打开"都走浏览器原生行为
       reicons();
     }catch(e){
+      if(mySeq !== ENG.seq) return;
       box.innerHTML = `<div class="py-2 text-center text-[11px] text-error">检索失败：${esc(e.message||e)}</div>`;
     }
   }
-  // 语义检索命中 → 打开会话抽屉并高亮/定位到对应轮次
-  // 语义检索命中 → 切到统一会话并打开抽屉、定位到对应轮次
-  async function openHitConversation(h){
-    if(!h.conversationId){ toast('原子记忆无对应会话'); return; }
-    await gotoConversation(h.source, h.conversationId, h.turnKey);
+  // ---- 写入记忆（#/memories/write，2026-12-15）：网页直接写一条 ----
+  // MCP 写入 = 与 MCP memory_save 同一条直写路径（mcp_server._save，含蒸馏账本 / 投影 / wiki 触发）；
+  // 手动写入 = 只写召回 units（source=memory），不进蒸馏账本、不参与 wiki 编译。
+  function memWriteSyncSource(){
+    const mcpEl = $('#memWriteSrcMcp'); if(!mcpEl) return;
+    const mcp = mcpEl.checked;
+    ['memWriteType','memWriteTopic','memWriteTtl'].forEach(id=>{
+      const el=$('#'+id); if(!el) return;
+      el.disabled = !mcp;
+      const lab = el.closest('label'); if(lab) lab.classList.toggle('opacity-40', !mcp);
+    });
+    const hint = $('#memWriteHint');
+    if(hint) hint.textContent = mcp
+      ? 'MCP 写入：与 MCP memory_save 同一条直写路径（写召回 units + 蒸馏账本 + 投影，参与 wiki 编译）；类型 / 主题 / TTL 生效。'
+      : '手动写入：只写召回 units（source=memory），列表类型显示「手动」；不进蒸馏账本、不参与 wiki 编译，类型 / 主题 / TTL 不适用。';
+  }
+  async function memWriteSubmit(){
+    if(memOpBusy) return;
+    const content = ($('#memWriteContent').value||'').trim();
+    if(!content){ toast('请输入记忆内容'); return; }
+    const src = $('#memWriteSrcMcp').checked ? 'mcp' : 'manual';
+    const body = {content, source: src, importance: ($('#memWriteImportance').value||'normal')};
+    const tags = ($('#memWriteTags').value||'').split(/[,，]/).map(s=>s.trim()).filter(Boolean);
+    if(tags.length) body.tags = tags;
+    if(src === 'mcp'){
+      body.type = ($('#memWriteType').value||'fact');
+      body.topic = ($('#memWriteTopic').value||'').trim();
+      body.ttl_days = Number($('#memWriteTtl').value||0)||0;
+    }
+    memOpBusy = true;
+    const btn = $('#memWriteSubmit');
+    if(btn) btn.disabled = true;
+    const out = $('#memWriteOut');
+    try{
+      const r = await fetchWithTimeout('/api/memories', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(body)}, 30000);
+      const d = await r.json().catch(()=>({}));
+      if(!r.ok) throw new Error((d && typeof d.detail==='string') ? d.detail : ('HTTP '+r.status));
+      if(out){ out.classList.remove('hidden'); out.textContent = (d.message||'已写入') + (d.id?('\n' + d.id):''); }
+      toast('记忆已写入');
+      if($('#memWriteContent')) $('#memWriteContent').value = '';
+      if($('#memWriteTags')) $('#memWriteTags').value = '';
+      loadMemories().catch(()=>{});
+    }catch(e){
+      if(out){ out.classList.remove('hidden'); out.textContent = '写入失败：' + (e.message||e); }
+      toast('写入失败：' + (e.message||e));
+    }finally{ memOpBusy = false; if(btn) btn.disabled = false; }
   }
   // 在抽屉内滚动定位到指定轮次并短暂高亮（轮次表头带 data-turn 锚）
   function locateTurn(tk){
@@ -1457,7 +2223,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   // 投影 399 行），面板要看的是**知识库本身**；"能否被召回"是另一件事。
   // ==================================================================
   const WIKI = { origin:'', domain:'', q:'', page:1, pageSize:120,
-                 data:null, loaded:false, bound:false };
+                 data:null, loaded:false, bound:false,
+                 sub:'browse',              // 二级视图：browse 浏览 / ops 运维 / feed 投喂
+                 viewPath:'' };             // 当前打开的页面绝对路径（''=在列表）
 
   const wikiEsc = s => String(s==null?'':s).replace(/[&<>"']/g,
     c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1652,6 +2420,8 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 
   async function openWikiPage(path){
     showWikiPage(true);
+    WIKI.viewPath = path;                 // 写进地址栏（#/wiki/browse?path=…）→ 刷新/新标签页能直达这一页
+    syncHash();
     $('#wikiPageTitle').textContent = '加载中…';
     $('#wikiPageMeta').textContent = '';
     $('#wikiPageBody').innerHTML = '<div class="text-xs text-muted-foreground">加载中…</div>';
@@ -1865,10 +2635,11 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     };
   }
 
-  // ===== 设置页：统一配置只读视图 =====
+  // ===== 设置页：统一配置视图 =====
   // `collapsed` 记的是用户**主动折叠**过的分组路径 —— 搜索会重渲染，
   // 若不记住，收起状态每次输入都被冲掉。
-  const CFG = { data: null, q: '', bound: false, collapsed: new Set() };
+  // `editing`：当前正在就地编辑的键（点分值）；同一时刻只开一个。
+  const CFG = { data: null, q: '', bound: false, collapsed: new Set(), editing: null };
 
   function cfgHit(e, q){
     if(!q) return true;
@@ -1918,12 +2689,30 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       // 脱敏与 drift 表同口径：`api_key` / `token` 这类键上屏必须是 `***`，
       // 否则设置页会把真实密钥明文铺在屏幕上（drift 表做了，正文区漏了）。
       const shown = node.value_raw ? cfgMask(node.path, node.value_raw) : '';
+      const meta = cfgEditable(node.path);      // 非只读且已登记的键才给编辑
+      const locked = !meta && (d.schema || {})[node.path];   // 登记为危险只读
+      if(CFG.editing === node.path){
+        // 编辑态：值原样进输入框（**不脱敏** —— 脱敏过的 `***` 存回去等于把
+        // 密钥改成三个星号；所以密钥键在服务端本就是只读，走不到这里）
+        return `<div class="flex flex-wrap items-center gap-x-2 gap-y-1 bg-warning-soft/40 px-2 py-[3px]">`
+          + `<span class="shrink-0 font-mono text-[11px] text-foreground">${esc(node.key)}</span>`
+          + `<input id="cfgEditInput" class="min-w-[12rem] flex-1 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[11px]" value="${esc(node.value_raw)}" spellcheck="false">`
+          + `<button data-cfg-save class="rounded bg-primary px-2 py-0.5 text-[11px] text-primary-foreground">保存</button>`
+          + `<button data-cfg-cancel class="rounded border border-border px-2 py-0.5 text-[11px]">取消</button>`
+          + `</div>`;
+      }
       const val = shown
         ? esc(shown)
         : '<span class="text-muted-foreground">—</span>';
+      const valCell = meta
+        ? `<span class="min-w-0 cursor-pointer break-all rounded font-mono text-[11px] text-primary underline decoration-dotted underline-offset-2 hover:bg-primary/10"
+                 data-cfg-edit="${esc(node.path)}" title="点击修改（第 ${node.line} 行；只替换该行，注释不动）">${val}</span>`
+          + `<span class="chip bg-primary/10 text-primary">可编辑</span>`
+        : `<span class="min-w-0 break-all font-mono text-[11px] text-primary" title="${esc(shown)}">${val}</span>`
+          + (locked ? `<i data-lucide="lock" class="h-3 w-3 shrink-0 text-muted-foreground" title="${esc(((d.schema||{})[node.path]||{}).desc || '只读')}"></i>` : '');
       return `<div class="flex flex-wrap items-baseline gap-x-2 px-2 py-[3px] hover:bg-muted/40">`
         + `<span class="shrink-0 font-mono text-[11px] text-foreground" title="${esc(node.path)}（第 ${node.line} 行）">${esc(node.key)}</span>`
-        + `<span class="min-w-0 break-all font-mono text-[11px] text-primary" title="${esc(shown)}">${val}</span>`
+        + valCell
         + `<span class="min-w-0 flex-1 text-[10px] leading-snug text-muted-foreground">${esc(node.comment || '')}`
         +   (over ? ` <span class="chip bg-warning-soft text-warning">被 ${esc(over.env)} 覆盖</span>` : '')
         + `</span></div>`;
@@ -1959,10 +2748,67 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   // 解决的是"人做配置更新"的痛点 —— 整篇覆盖会把注释（"为什么这么配"）冲掉，
   // 手工逐段对照又容易漏，而漏掉的键**不会报错**，它安静地取默认值。
   // 这里只报告、一个字都不写文件；值里可能含密钥，必须脱敏后才上屏。
-  const CFG_SENSITIVE = /(api_key|token|secret|password|passwd|access_key)/i;
+  // 与服务端同一口径：按词边界匹配，`maxTokens` / `max_tokens` 计数键不误伤。
+  const CFG_SENSITIVE = /(?:^|[^a-z])(api_key|token|secret|password|passwd|access_key)(?:$|[^a-z])/i;
   function cfgMask(path, val){
     if(CFG_SENSITIVE.test(path || '')) return '***';
     return val == null ? '' : String(val);
+  }
+
+  // ---- 配置写回（2026-12-13 新增）----
+  // 服务端有三层保护（`_CONFIG_META` 键白名单 / 值校验 / 落盘前自检 + `.bak` +
+  // 原子写）；前端只管两件事：让"哪些键能改"看得见，以及别让用户白等 ——
+  // 改配置是写用户手写文件的动作，必须二次确认；成功后重载界面。
+  function cfgEditable(path){
+    const m = ((CFG.data || {}).schema || {})[path];
+    return (m && !m.readonly) ? m : null;
+  }
+
+  async function cfgSave(path){
+    const inp = $('#cfgEditInput');
+    if(!inp) return;
+    const meta = cfgEditable(path) || {};
+    const t = (inp.value || '').trim();
+    // 按声明类型转换：服务端也会校验，但这里先转对才能给出人看得懂的确认框。
+    // 布尔绝不能靠"非空即真" —— `"false"` 就是真值，那是经典坑。
+    let v = inp.value;
+    if(meta.type === 'bool'){
+      if(/^(1|true|yes|on|y|t|是|开)$/i.test(t)) v = true;
+      else if(/^(0|false|no|off|n|f|否|关)$/i.test(t) || t === '') v = false;
+      else { toast('布尔值只接受 true / false'); return; }
+    }else if(meta.type === 'int'){
+      v = parseInt(t, 10);
+      if(!Number.isFinite(v)){ toast('请输入整数'); return; }
+    }else if(meta.type === 'float'){
+      v = parseFloat(t);
+      if(!Number.isFinite(v)){ toast('请输入数字'); return; }
+    }
+
+    const shown = typeof v === 'boolean' ? (v ? 'true' : 'false') : JSON.stringify(v);
+    // 备份名**必须从实际配置路径算**：早先这里写死成 `agentmemhub.yaml.bak`，
+    // 而 `AGENTMEMHUB_CONFIG` 指到别的文件（如 agentmemhub.slim.yaml）时，
+    // 确认框会指着一个根本不存在的备份名。写回的结果里虽有 `backup`，但确认
+    // 发生在请求**之前**，只能从 `GET /api/config` 的 `file` 推。
+    const cfgFile = String((CFG.data || {}).file || 'agentmemhub.yaml');
+    const cfgBase = cfgFile.split(/[\\/]/).pop();
+    if(!confirm(`修改配置 ${path}\n\n新值：${shown}\n\n`
+      + `写回 ${cfgBase}\n只替换该行的值，注释与键顺序不动；原文件先备份为 ${cfgBase}.bak。\n\n`
+      + `面板进程立刻生效；MCP 服务端 / CLI / wiki 批次需重启后才读到新值。`)) return;
+
+    try{
+      const r = await fetchWithTimeout('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path, value: v }),
+      }, 20000);
+      const d = await r.json().catch(() => ({}));
+      if(!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail : ('HTTP ' + r.status));
+      CFG.editing = null;
+      await loadConfig();
+      toast(d.changed ? `已写入 ${path} = ${d.new_raw}` : `${path} 值未变，文件未改动`);
+    }catch(e){
+      toast('写入失败：' + e.message);
+    }
   }
 
   function renderDrift(dr){
@@ -2044,6 +2890,27 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       clearTimeout(t);
       const v = e.target.value;
       t = setTimeout(() => { CFG.q = v; if(CFG.data) renderConfig(); }, 200);
+    });
+    // 就地编辑：事件委托到容器（行是每次 render 重建的，逐行绑会漏）。
+    $('#cfgList').addEventListener('click', e => {
+      const ed = e.target.closest('[data-cfg-edit]');
+      if(ed){
+        CFG.editing = ed.dataset.cfgEdit;
+        renderConfig();
+        const inp = $('#cfgEditInput');
+        if(inp){ inp.focus(); inp.select(); }
+        return;
+      }
+      if(e.target.closest('[data-cfg-cancel]')){
+        CFG.editing = null; renderConfig(); return;
+      }
+      const sv = e.target.closest('[data-cfg-save]');
+      if(sv){ cfgSave(CFG.editing); }
+    });
+    $('#cfgList').addEventListener('keydown', e => {
+      if(!CFG.editing) return;
+      if(e.key === 'Enter'){ e.preventDefault(); cfgSave(CFG.editing); }
+      else if(e.key === 'Escape'){ CFG.editing = null; renderConfig(); }
     });
     // `<details>` 的 toggle **不冒泡**，只能在捕获阶段收。记住用户主动折叠了
     // 哪几节 —— 否则搜索触发重渲染，收起状态会被一起冲掉。
@@ -2239,6 +3106,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 
   function renderOpsTriggers(){
     const t = OPS.triggers || {}, c = t.config || {}, st = t.state || {};
+    const ip = t.in_progress || {};
+    $('#opsStopWikiBtn').classList.toggle('hidden', !ip.running);
+    $('#opsStopWikiBtn').textContent = ip.stop_requested ? '已请求停止…' : '请求停止更新';
     $('#opsTriggerForm').innerHTML = `
       <label class="flex items-center gap-1.5">
         <input id="opsTrigEnabled" type="checkbox" ${c.enabled?'checked':''}> 启用自动触发
@@ -2495,6 +3365,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     $('#feedDetailTitle').textContent = d.title || '(无标题)';
     // 仅当素材有交付物时才给「在浏览中打开」—— 失败/未转换的没有知识页可跳
     $('#feedOpenKbBtn').classList.toggle('hidden', !d.kb_path);
+    if(d.kb_path) $('#feedOpenKbBtn').href = wikiPageHref(d.kb_path);   // 新标签页直开该知识页
     const rows = [
       ['类型', d.kind],
       ['状态', FEED_STATUS[d.status] || d.status],
@@ -2895,27 +3766,30 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     await feedPutFormats(null);
   }
 
-  // 素材 → 知识页：`kb_path` 与浏览页的 `path` 是同一个绝对路径，直接跳过去。
-  // 这是"源有问题"与"页有问题"之间的桥梁 —— 看到告警能立刻翻到成品长什么样。
-  function feedOpenKbPage(){
-    const p = FEED.detail && FEED.detail.kb_path;
-    if(!p) return;
-    wkSwitchSub('browse');
-    openWikiPage(p);
-  }
-
   // 二级切换：浏览（页面）/ 运维（补跑·触发器·批次）/ 投喂（素材登记）
   function wkSwitchSub(which){
     const cur = (which === 'ops' || which === 'feed') ? which : 'browse';
+    WIKI.sub = cur;
     $('#wikiBrowsePane').classList.toggle('hidden', cur !== 'browse');
     $('#wikiOpsPane').classList.toggle('hidden', cur !== 'ops');
     $('#wikiFeedPane').classList.toggle('hidden', cur !== 'feed');
-    $('#wkTabBrowse').classList.toggle('active', cur === 'browse');
-    $('#wkTabOps').classList.toggle('active', cur === 'ops');
-    $('#wkTabFeed').classList.toggle('active', cur === 'feed');
     if(cur === 'ops' && !OPS.loaded) loadOps();
     if(cur === 'feed' && !FEED.loaded) loadFeed();
+    syncSideNav();
+    syncHash();
     reicons();
+  }
+
+  // 侧栏「知识库」分组里的二级入口（浏览 / 运维 / 投喂）。
+  // 点「浏览」= 回到页面清单；想直接看某一页走 wikiPageHref(path)（新标签页）。
+  function gotoWikiSub(which){
+    const sub = (which === 'ops' || which === 'feed') ? which : 'browse';
+    if(sub === 'browse' && curTab === 'wiki' && WIKI.viewPath){
+      WIKI.viewPath = '';
+      showWikiPage(false);
+    }
+    switchTab('wiki');
+    wkSwitchSub(sub);
   }
 
   // 任务状态同步到运维页：运行中 → 顶部状态条 + 数据区降透明 + 禁用启动类按钮。
@@ -3005,17 +3879,24 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
 
   async function opsTriggerRun(){
     const ok = await confirmModal('手动触发一次检测',
-      '立即按规则检测（可强制），命中则执行一次增量更新。**同步执行、分钟级**，'
-      + '期间页面会等待返回。');
+      '立即按规则检测，命中则把增量更新提交为**后台任务**（分钟级），'
+      + '进度看顶部进度条，页面无需等待请求返回。');
+    if(!ok) return;
+    opsSubmitJob('/api/wiki/trigger/run');
+  }
+
+  async function opsStopWiki(){
+    // 自动触发（MCP 写入钩子）与同步手动检测不在 web 任务槽里，/api/admin/job/cancel
+    // 管不到；这里落的是跨进程旗标，wiki.update 在下一个阶段边界收工（不硬杀线程）。
+    const ok = await confirmModal('请求停止 wiki 更新',
+      '**不立即停**：在当前阶段（L1 或 L2）结束后的检查点收工；'
+      + '已写出的页面保留，基线不前进，下轮增量会重算。');
     if(!ok) return;
     try{
-      $('#opsUpdatedAt').textContent = '检测中（可能要几分钟）…';
-      // 必须显式 POST：`opsFetch` 不传 opts 时是 GET，而后端这条路由只收 POST，
-      // 漏掉的后果是按钮永久 405（不是"偶尔失败"，是百分百失败）。
-      const d = await opsFetch('/api/wiki/trigger/run', { method:'POST' });
-      toast('检测完成：' + ((d && (d.action || (d.should_run ? '已触发' : '未命中规则'))) || 'ok'));
+      const d = await opsFetch('/api/wiki/trigger/stop', {method:'POST'});
+      toast(d.reason || '已请求停止：在下一个阶段边界收工');
       loadOps();
-    }catch(e){ toast('检测失败：' + e.message); loadOps(); }
+    }catch(e){ toast('停止失败：' + e.message); }
   }
 
   async function opsRetryFailures(){
@@ -3045,7 +3926,13 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       const d = await opsFetch('/api/wiki/pending/drop', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ids, mode, confirm: hard, out: opsDirs().l1})});
-      toast(d && d.ok === false ? ('未处理：' + (d.error || '未知')) : `已处理 ${ids.length} 条`);
+      // 后端 `wiki_pending.drop()` 的失败形状是 `{error: ...}`（**没有** `ok` 键），
+      // 成功是 `{dropped: n, rejected: [...]}`。旧判断 `d.ok === false` 恒为 false
+      // ⇒ 失败一律显示"已处理 N 条"（N 还是本地勾选数，不是真删掉的数）。
+      toast(d && d.error ? ('未处理：' + d.error)
+                         : `已处理 ${d && d.dropped != null ? d.dropped : ids.length} 条`
+                           + (d && d.rejected && d.rejected.length
+                              ? `（${d.rejected.length} 条被拒，见控制台）` : ''));
       OPS.sel.clear();
       loadOps();
     }catch(e){ toast('处理失败：' + e.message); }
@@ -3077,7 +3964,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       const d = await opsFetch('/api/wiki/pending/restore', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ids, out: opsDirs().l1})});
-      toast(d && d.ok === false ? ('未恢复：' + (d.error || '未知')) : `已恢复 ${ids.length} 条`);
+      // 同 drop：失败是 `{error: ...}`，成功是 `{restored: n}`（无 `ok` 键）
+      toast(d && d.error ? ('未恢复：' + d.error)
+                         : `已恢复 ${d && d.restored != null ? d.restored : ids.length} 条`);
       opsExitIgnored();
     }catch(e){ toast('恢复失败：' + e.message); }
   }
@@ -3169,7 +4058,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       const v = e.target.value;
       t = setTimeout(()=>{ WIKI.q = v.trim(); WIKI.page = 1; loadWiki(); }, 250);
     });
-    $('#wikiBack').onclick = () => showWikiPage(false);
+    $('#wikiBack').onclick = () => { WIKI.viewPath = ''; showWikiPage(false); syncHash(); };
     // 正文是整块 innerHTML 重绘的，所以委托到容器 —— 逐徽章绑会在每次翻页后失效
     $('#wikiPageBody').addEventListener('click', e => {
       const cite = e.target.closest('.md-cite[data-mid]');
@@ -3184,10 +4073,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(e.key === 'Escape' && !$('#memoPeek').classList.contains('hidden')) closeMemoPeek();
     });
 
-    // ---- 二级切换（浏览 / 运维 / 投喂）与运维动作 ----
-    $('#wkTabBrowse').onclick = () => wkSwitchSub('browse');
-    $('#wkTabOps').onclick = () => wkSwitchSub('ops');
-    $('#wkTabFeed').onclick = () => wkSwitchSub('feed');
+    // ---- 二级切换（浏览 / 运维 / 投喂）已移到左侧导航「知识库」分组（gotoWikiSub）----
     // 投喂视图（第一期只读）：筛选 / 详情 / 格式白名单 / 体检
     $('#feedRefreshBtn').onclick = () => { loadFeed(); if(FEED.lint) loadFeedLint(); };
     $('#feedLintBtn').onclick = () => loadFeedLint();
@@ -3199,7 +4085,6 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(row) openFeedDetail(row.dataset.doc);
     });
     $('#feedBack').onclick = () => showFeedDetail(false);
-    $('#feedOpenKbBtn').onclick = () => feedOpenKbPage();
     // 投喂写入与操作（第二期）
     $('#feedAddToggle').onclick = () => feedToggleBox('#feedAddBody', '#feedAddToggle');
     $('#feedScanToggle').onclick = () => feedToggleBox('#feedScanBody', '#feedScanToggle');
@@ -3216,6 +4101,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     $('#opsRefreshBtn').onclick = () => loadOps();
     $('#opsUpdateBtn').onclick = () => opsUpdate();
     $('#opsTriggerBtn').onclick = () => opsTriggerRun();
+    $('#opsStopWikiBtn').onclick = () => opsStopWiki();
     $('#opsCancelBtn').onclick = () => opsCancel();
     $('#opsRetryBtn').onclick = () => opsRetryFailures();
     $('#opsSaveTriggersBtn').onclick = () => opsSaveTriggers();
@@ -3253,39 +4139,260 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   }
 
   // ==================================================================
+  // 左侧导航（可折叠的层级菜单）：宽屏展开/图标栏 + 窄屏抽屉
+  // ==================================================================
+  // 一级=分组（数据 / 知识库 / 系统），二级=页面（统一会话 / 记忆报表 / 浏览 / 运维 / 投喂 / 设置）。
+  // 两种收起状态都存 localStorage：整栏收成图标栏（amh-nav-rail）、单个分组折叠（amh-nav-groups）。
+  const NAV_KEY_RAIL = 'amh-nav-rail', NAV_KEY_GROUPS = 'amh-nav-groups';
+  const NAV = { rail:false, groups:{} };
+  try{ NAV.rail = localStorage.getItem(NAV_KEY_RAIL) === '1'; }catch(e){}
+  try{ NAV.groups = JSON.parse(localStorage.getItem(NAV_KEY_GROUPS) || '{}') || {}; }catch(e){}
+  function navInit(){
+    $$('#sideMenu [data-group-toggle]').forEach(btn=>{
+      btn.onclick = () => navToggleGroup(btn.dataset.groupToggle);
+    });
+    // 一级页面按钮：设置（用 data-tab）；统一会话/记忆报表已扩成嵌套分组（data-ops / data-msub）；知识库三个子页面用 data-wiki-sub
+    $$('#sideMenu [data-tab]').forEach(btn=>{
+      btn.onclick = () => { closeMobileNav(); switchTab(btn.dataset.tab); };
+    });
+    $$('#sideMenu [data-wiki-sub]').forEach(btn=>{
+      btn.onclick = () => { closeMobileNav(); gotoWikiSub(btn.dataset.wikiSub); };
+    });
+    // 「统一会话 → 记忆操作」四个子页（2026-12-15 的二级菜单）
+    $$('#sideMenu [data-ops]').forEach(btn=>{
+      btn.onclick = () => { closeMobileNav(); gotoOps(btn.dataset.ops); };
+    });
+    // 「记忆报表」二级子页（2026-12-15）：记忆列表 / 语义检索 / 记忆库健康 / 生命周期
+    $$('#sideMenu [data-msub]').forEach(btn=>{
+      btn.onclick = () => { closeMobileNav(); gotoMemSub(btn.dataset.msub); };
+    });
+    const cb = $('#sideCollapseBtn'); if(cb) cb.onclick = () => navSetRail(!NAV.rail);
+    const mb = $('#sideMenuBtn'); if(mb) mb.onclick = () => $('#app').classList.add('side-open');
+    const sc = $('#sideScrim'); if(sc) sc.onclick = closeMobileNav;
+    navApply();
+  }
+  function navApply(){
+    $('#app').classList.toggle('side-rail', NAV.rail);
+    $$('#sideMenu .side-group').forEach(g=>{
+      const collapsed = !!NAV.groups[g.dataset.group];
+      g.classList.toggle('collapsed', collapsed);
+      const btn = g.querySelector(':scope > [data-group-toggle]');
+      if(btn) btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+    const cb = $('#sideCollapseBtn');
+    if(cb){
+      cb.title = NAV.rail ? '展开侧栏' : '折叠为图标栏';
+      cb.innerHTML = '<i data-lucide="' + (NAV.rail ? 'panel-left-open' : 'panel-left-close') +
+        '" class="h-4 w-4"></i><span class="side-label">' + (NAV.rail ? '展开侧栏' : '收起侧栏') + '</span>';
+      reicons();
+    }
+  }
+  function navToggleGroup(name){
+    NAV.groups[name] = !NAV.groups[name];
+    try{ localStorage.setItem(NAV_KEY_GROUPS, JSON.stringify(NAV.groups)); }catch(e){}
+    navApply();
+  }
+  function navSetRail(on){
+    NAV.rail = !!on;
+    try{ localStorage.setItem(NAV_KEY_RAIL, NAV.rail ? '1' : '0'); }catch(e){}
+    navApply();
+  }
+  function closeMobileNav(){ $('#app').classList.remove('side-open'); }
+  // 当前页高亮 + 它所在的分组若被收起则自动展开 + 顶部面包屑文字
+  function syncSideNav(){
+    $$('#sideMenu [data-tab]').forEach(b=>b.classList.toggle('active', b.dataset.tab === curTab));
+    $$('#sideMenu [data-wiki-sub]').forEach(b=>b.classList.toggle('active',
+      curTab === 'wiki' && b.dataset.wikiSub === (WIKI.sub || 'browse')));
+    $$('#sideMenu [data-ops]').forEach(b=>b.classList.toggle('active',
+      curTab === 'ops' && b.dataset.ops === (MOPS.page || 'ingest')));
+    $$('#sideMenu [data-msub]').forEach(b=>b.classList.toggle('active',
+      curTab === 'memories' && b.dataset.msub === (MEMS.sub || 'list')));
+    const on = $('#sideMenu .side-item.active');
+    if(!on) return;
+    // 当前页在收起的组里 → 沿祖先链逐层展开（嵌套的「统一会话」子组也算）
+    const gs = []; let g = on.closest('.side-group');
+    while(g){ gs.push(g); g = g.parentElement ? g.parentElement.closest('.side-group') : null; }
+    let opened = false;
+    gs.forEach(x=>{ if(NAV.groups[x.dataset.group]){ NAV.groups[x.dataset.group] = false; opened = true; } });
+    if(opened){
+      try{ localStorage.setItem(NAV_KEY_GROUPS, JSON.stringify(NAV.groups)); }catch(e){}
+      navApply();
+    }
+    const lbl = on.querySelector('.side-label'), cr = $('#crumbLabel');
+    if(cr && lbl) cr.textContent = lbl.textContent;
+  }
+
+  // ==================================================================
+  // 哈希路由：当前页状态写进地址栏，新标签页 / 刷新 / 后退都能回到同一处
+  // ==================================================================
+  //   #/convs（+ ?source=&cid=&turn= 打开某会话抽屉并定位轮次）
+  //   #/memories（+ ?sessionUid=&conversationId=&title= 按会话筛选）＝ 记忆列表
+  //   #/memories/search、#/memories/health、#/memories/lifecycle（记忆报表二级子页）
+  //   #/wiki/browse（+ ?path= 某知识页）、#/wiki/ops、#/wiki/feed、#/settings
+  // 旧格式 #convs / #memories / #wiki / #settings 也兼容（parseRoute 落到默认分支）。
+  function convHref(source, cid, turnKey){
+    const p = new URLSearchParams();
+    if(source != null) p.set('source', source);
+    if(cid != null) p.set('cid', cid);
+    if(turnKey) p.set('turn', turnKey);
+    const qs = p.toString();
+    return '#/convs' + (qs ? '?' + qs : '');
+  }
+  function memoriesHref(o){
+    o = o || {};
+    const p = new URLSearchParams();
+    if(o.sessionUid != null && o.sessionUid !== '') p.set('sessionUid', String(o.sessionUid));
+    if(o.conversationId) p.set('conversationId', o.conversationId);
+    if(o.title) p.set('title', o.title);
+    const qs = p.toString();
+    return '#/memories' + (qs ? '?' + qs : '');
+  }
+  function wikiPageHref(path){
+    return '#/wiki/browse?' + new URLSearchParams({path}).toString();
+  }
+  function wikiSubHref(sub){ return '#/wiki/' + (sub === 'ops' ? 'ops' : (sub === 'feed' ? 'feed' : 'browse')); }
+
+  function parseRoute(){
+    const raw = (location.hash || '').replace(/^#\/?/, '');
+    const qi = raw.indexOf('?');
+    const path = (qi >= 0 ? raw.slice(0, qi) : raw).replace(/\/+$/, '');
+    const q = new URLSearchParams(qi >= 0 ? raw.slice(qi + 1) : '');
+    if(path === 'wiki/ops') return { tab:'wiki', sub:'ops', q };
+    if(path === 'wiki/feed') return { tab:'wiki', sub:'feed', q };
+    if(path === 'wiki' || path === 'wiki/browse') return { tab:'wiki', sub:'browse', q };
+    if(path === 'ops' || path.indexOf('ops/') === 0){
+      const pg = path.indexOf('ops/') === 0 ? path.slice(4) : 'ingest';
+      return { tab:'ops', page: (pg==='clean'||pg==='distill'||pg==='push') ? pg : 'ingest', q };
+    }
+    if(path === 'settings') return { tab:'settings', q };
+    if(path === 'memories' || path.indexOf('memories/') === 0){
+      const ms = path.indexOf('memories/') === 0 ? path.slice(9) : 'list';
+      return { tab:'memories', sub: (MEMS_SUBS.indexOf(ms) >= 0 ? ms : 'list'), q };
+    }
+    return { tab:'convs', q };
+  }
+  // 把当前页状态写回地址栏。replaceState 不产生历史条目、也不触发 hashchange。
+  function syncHash(){
+    try{
+      let h;
+      if(curTab === 'convs'){
+        h = curConv ? convHref(curConv.source, curConv.id, curTurnKey) : '#/convs';
+      }else if(curTab === 'memories'){
+        // 二级子页（非 list）走 #/memories/<子页>；记忆列表仍用 #/memories[?筛选]
+        h = (MEMS.sub && MEMS.sub !== 'list')
+          ? memSubHref(MEMS.sub)
+          : ((MEMF.sessionUid != null || MEMF.conversationId)
+              ? memoriesHref({sessionUid:MEMF.sessionUid, conversationId:MEMF.conversationId, title:MEMF.convLabel})
+              : '#/memories');
+      }else if(curTab === 'wiki'){
+        h = (WIKI.sub === 'ops' || WIKI.sub === 'feed')
+          ? wikiSubHref(WIKI.sub)
+          : (WIKI.viewPath ? wikiPageHref(WIKI.viewPath) : '#/wiki/browse');
+      }else if(curTab === 'ops'){
+        h = '#/ops/' + (MOPS.page || 'ingest');
+      }else h = '#/settings';
+      if(location.hash !== h) history.replaceState(null, '', h);
+    }catch(e){}
+  }
+  // 从地址栏恢复页面（首次载入 + 浏览器前进/后退/手改 hash 触发 hashchange）
+  async function applyRoute(){
+    const r = parseRoute(), q = r.q || new URLSearchParams();
+    if(r.tab === 'convs'){
+      const src = q.get('source'), cid = q.get('cid');
+      switchTab('convs');
+      if(src && cid) await gotoConversation(src, cid, q.get('turn') || '');
+      else { closeDrawer(); syncHash(); }
+    }else if(r.tab === 'memories'){
+      MEMS.sub = (MEMS_SUBS.indexOf(r.sub) >= 0) ? r.sub : 'list';
+      const su = q.get('sessionUid'), cid = q.get('conversationId') || null;
+      if(MEMS.sub === 'list' && (su !== null || cid)){
+        gotoMemories({ sessionUid: (su !== null && su !== '') ? Number(su) : null,
+                       conversationId: cid, title: q.get('title') || '' });
+      }else{
+        MEMF.sessionUid = null; MEMF.conversationId = null; MEMF.convLabel = '';
+        syncMemFilters();
+        switchTab('memories');
+        syncHash();
+      }
+    }else if(r.tab === 'wiki'){
+      const sub = r.sub || 'browse';
+      switchTab('wiki');
+      wkSwitchSub(sub);
+      if(sub === 'browse'){
+        const p = q.get('path');
+        if(p) openWikiPage(p);
+        else { WIKI.viewPath = ''; showWikiPage(false); syncHash(); }
+      }
+    }else if(r.tab === 'ops'){
+      switchTab('ops');
+      opsGo(r.page || 'ingest');
+    }else{
+      switchTab('settings');
+    }
+  }
+  window.addEventListener('hashchange', () => { applyRoute(); });
+
+  // ---- 记忆报表二级子页（2026-12-15）：记忆列表 / 语义检索 / 记忆库健康 / 生命周期 ----
+  // 与「统一会话 → 记忆操作」同款：侧栏子项（data-msub）+ 哈希路由（#/memories/<子页>）
+  // + #viewMemories 里四个 .mem-pane，只显示当前子页；健康/生命周期进页才懒加载。
+  function memSubHref(sub){ return '#/memories/' + (MEMS_SUBS.indexOf(sub) >= 0 ? sub : 'list'); }
+  function memShowSub(){
+    const cap = (MEMS.sub || 'list').replace(/^./, c=>c.toUpperCase());
+    $$('#viewMemories .mem-pane').forEach(p=>p.classList.toggle('hidden', p.id !== 'memPane' + cap));
+  }
+  function memLoadSub(){
+    const sub = MEMS.sub || 'list';
+    if(sub === 'health') return loadHealth();
+    if(sub === 'lifecycle') return loadLifecycle();
+    if(sub === 'search') return Promise.resolve();   // 检索记忆：回车才发请求，无首屏数据
+    if(sub === 'write') return Promise.resolve();    // 写入记忆：表单，无首屏数据
+    return loadMemories();
+  }
+  function gotoMemSub(sub){
+    MEMS.sub = MEMS_SUBS.indexOf(sub) >= 0 ? sub : 'list';
+    switchTab('memories');
+  }
+  // ==================================================================
   // 记忆报表页（Tab 2）：筛选 chips + 记忆列表 + ⭐加权/反馈 + 双向跳转
   // ==================================================================
   function switchTab(tab, opts){
-    curTab = (tab==='memories'||tab==='wiki'||tab==='settings') ? tab : 'convs';
-    const isMem = curTab==='memories', isWiki = curTab==='wiki', isSet = curTab==='settings';
-    const isData = isMem || isWiki || isSet;      // 非会话页：会话页的筛选条 / 摘要条都收起
+    curTab = (tab==='memories'||tab==='wiki'||tab==='settings'||tab==='ops') ? tab : 'convs';
+    const isMem = curTab==='memories', isWiki = curTab==='wiki', isSet = curTab==='settings', isOps = curTab==='ops';
+    const isData = isMem || isWiki || isSet || isOps;      // 非会话页：会话页的筛选条 / 摘要条都收起
     closeDrawer();                       // 切页收起详情抽屉（避免遮罩挡住另一页）
     $('#viewConvs').classList.toggle('hidden', isData);
     $('#viewMemories').classList.toggle('hidden', !isMem);
     $('#viewWiki').classList.toggle('hidden', !isWiki);
     $('#viewSettings').classList.toggle('hidden', !isSet);
+    $('#viewOps').classList.toggle('hidden', !isOps);
     $('#convFilterBar').classList.toggle('hidden', isData);
     $('#convFilterBar').classList.toggle('flex', !isData);
-    $('#memFilterBar').classList.toggle('hidden', !isMem);
-    $('#memFilterBar').classList.toggle('flex', isMem);
+    const memList = isMem && (MEMS.sub || 'list') === 'list';   // 筛选条只属于「记忆列表」子页
+    $('#memFilterBar').classList.toggle('hidden', !memList);
+    $('#memFilterBar').classList.toggle('flex', memList);
     if(isData){
       $('#filterSummary').classList.add('hidden');
       $('#filterSummary').classList.remove('flex');
     }else if($('#summaryChips').innerHTML){
       updateSummary();                     // 回到会话页恢复摘要条
     }
-    $$('.tab-btn').forEach(b=>b.classList.toggle('active', b.dataset.tab===curTab));
-    try{ history.replaceState(null,'', isWiki?'#wiki':(isSet?'#settings':(isMem?'#memories':'#convs'))); }catch(e){}
-    if(isMem && !(opts && opts.silent)) loadMemories().catch(()=>{});
+    syncSideNav();
+    closeMobileNav();
+    syncHash();
+    // 记忆报表四个子页：只显示当前 pane，按子页懒加载各自的只读数据
+    if(isMem){ memShowSub(); if(!(opts && opts.silent)) memLoadSub().catch(()=>{}); }
     // 知识库页**懒加载**：首次切过去才拉数据（不拖慢首屏）
     if(isWiki){ initWikiTab(); if(!WIKI.loaded) loadWiki(); }
     // 设置页同理懒加载：只在首次切过去时读一次配置文件
     if(isSet){ initSettingsTab(); if(!CFG.data) loadConfig(); }
+    // 记忆操作（统一会话 → 记忆操作）：四个子页共用一页容器，进页就绑事件
+    if(isOps){ opsInit(); }
     reicons();
   }
   // 会话 → 记忆报表：按该会话筛选（sessionUid 优先，回退 conversationId）
   function gotoMemories(opts){
     const o = opts || {};
+    MEMS.sub = 'list';                    // 按会话筛选的是「记忆列表」子页
     MEMF.sessionUid = (o.sessionUid!=null) ? o.sessionUid : null;
     MEMF.conversationId = o.conversationId || null;
     MEMF.convLabel = o.title || o.conversationId || '';
@@ -3304,13 +4411,180 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       c = { source, id:cid, title:'（不在当前筛选列表）', model:'', cwd:'',
             eventCount:0, roles:[], createdAt:0, updatedAt:0, sessionUid:null };
     }
-    await openDrawer(c);
+    await openDrawer(c, turnKey);
     if(turnKey) locateTurn(turnKey);
   }
+  // ==================================================================
+  // 记忆操作（统一会话 → 记忆操作）：提取会话 → 清洗数据 → 蒸馏记忆 → 写入记忆
+  // 一步一页：每页 = 数据现状（卡片 + 分布表） + 这一步动作（按钮） + 共用输出区。
+  // 现状来自只读聚合 /api/admin/overview；动作仍走原有 /api/admin/* 端点。
+  // ==================================================================
+  const MOPS = { page:'ingest', inited:false, data:null, seq:0 };
+  const MOPS_PAGES = ['ingest','clean','distill','push'];
+  function opsHref(pg){ return '#/ops/' + (MOPS_PAGES.indexOf(pg) >= 0 ? pg : 'ingest'); }
+  function gotoOps(pg){ switchTab('ops'); opsGo(pg); }
+  function opsGo(pg){
+    pg = MOPS_PAGES.indexOf(pg) >= 0 ? pg : 'ingest';
+    MOPS.page = pg;
+    $$('.ops-pane').forEach(el=>el.classList.toggle('hidden', el.id !== 'opsPane' + pg.charAt(0).toUpperCase() + pg.slice(1)));
+    $$('#opsSteps [data-ops-step]').forEach(b=>b.classList.toggle('active', b.dataset.opsStep === pg));
+    syncSideNav();
+    syncHash();
+    if(!MOPS.data) opsLoad();
+    else opsRender();
+    reicons();
+  }
+  function opsInit(){
+    if(MOPS.inited) return;
+    MOPS.inited = true;
+    $$('#opsSteps [data-ops-step]').forEach(b=>{ b.onclick = () => opsGo(b.dataset.opsStep); });
+    const run = (id, fn) => { const b=$(id); if(b) b.onclick = fn; };
+    run('#opsIngestRun', opsIngestSubmit);
+    run('#opsCleanRun', opsCleanSubmit);
+    run('#opsDistillRun', opsDistillSubmit);
+    run('#opsPushRun', opsPushSubmit);
+    const all = $('#opsIngestSelectAll');
+    if(all) all.onchange = () => { $$('.ops-ingest-chk').forEach(c=>{ if(!c.disabled) c.checked = all.checked; }); };
+    const clr = $('#opsOutClear');
+    if(clr) clr.onclick = () => { opsSetOut(''); const n=$('#opsOutName'); if(n) n.textContent=''; };
+  }
+  function opsSetOut(text){
+    const oo=$('#opsOut'), oe=$('#opsOutEmpty');
+    if(oo){ oo.textContent = text || ''; oo.classList.toggle('hidden', !text); }
+    if(oe) oe.classList.toggle('hidden', !!text);
+  }
+  async function opsLoad(){
+    const seq = ++MOPS.seq;
+    try{
+      const r = await fetchWithTimeout('/api/admin/overview', {}, 10000);
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      if(seq !== MOPS.seq) return;
+      MOPS.data = d;
+      opsRender();
+    }catch(e){
+      if(seq === MOPS.seq) toast('读取记忆操作概览失败：' + (e.message || e));
+    }
+  }
+  let opsJobRunning = false;
+  function opsSetButtons(busy){
+    opsJobRunning = !!busy;
+    const d = MOPS.data || {}, ing = d.ingest || {};
+    const b1 = $('#opsIngestRun'); if(b1) b1.disabled = !!busy || ing.enabled === false;
+    const b2 = $('#opsCleanRun'); if(b2) b2.disabled = !!busy;
+    const b3 = $('#opsDistillRun'); if(b3) b3.disabled = !!busy;
+    const b4 = $('#opsPushRun'); if(b4) b4.disabled = !!busy || !lastEngineOnline;
+  }
+  function fillOpsSources(){
+    const names = (D.stats.sources || []).map(s=>s.source);
+    ['#opsCleanSource','#opsDistillSource','#opsPushSource'].forEach(sel=>{
+      const s = $(sel); if(!s) return; const cur = s.value;
+      s.innerHTML = '<option value="">全部来源</option>' + names.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('');
+      s.value = names.indexOf(cur) >= 0 ? cur : '';
+    });
+  }
+  function opsRender(){
+    const d = MOPS.data; if(!d) return;
+    const ing = d.ingest || {}, cl = d.clean || {}, di = d.distill || {}, pu = d.push || {};
+    // ---- ① 提取会话 ----
+    $('#opsIngestStored').textContent = fmtNum(ing.total || 0);
+    $('#opsIngestLocated').textContent = `${fmtNum(ing.located || 0)} / ${fmtNum(ing.total || 0)}`;
+    const ingLast = (ing.sources || []).reduce((m, x) => Math.max(m, (x && x.lastTs) || 0), 0);
+    $('#opsIngestLast').textContent = ingLast ? relTime(ingLast) : '—';
+    const iw = $('#opsIngestWarn');
+    if(ing.enabled === false){
+      iw.classList.remove('hidden');
+      iw.textContent = '采集已停用（配置 ingest.enabled=false）：可查看来源数据，但提取会被拒绝。到「系统 → 设置」把 ingest.enabled 改为 true，并重启服务后生效。';
+    }else iw.classList.add('hidden');
+    $('#opsIngestTbody').innerHTML = (ing.sources || []).map(s=>{
+      let st = '<span class="text-muted-foreground">已同步</span>', pend = '0';
+      if(!s.located){ st = '<span class="text-muted-foreground">未定位到数据源</span>'; pend = '—'; }
+      else if(s.pendingState === 'full'){ st = '<span class="text-warning">需整源重扫</span>'; pend = '全部'; }
+      else if(s.pendingState === 'updates'){
+        const pp = s.pending || {};
+        st = '<span class="text-primary">有更新</span>';
+        pend = `+${fmtNum(pp.added || 0)} / ~${fmtNum(pp.updated || 0)}`;
+      }
+      return `<tr>
+        <td class="px-3 py-2"><input type="checkbox" class="ops-ingest-chk h-3.5 w-3.5 accent-primary" data-source="${esc(s.source)}"${s.located ? '' : ' disabled'}></td>
+        <td class="px-3 py-2"><div class="font-medium text-foreground">${esc(s.label || s.source)}</div>${s.path ? `<div class="mt-0.5 max-w-[280px] truncate text-[10.5px] text-muted-foreground" title="${esc(s.path)}">${esc(s.path)}</div>` : ''}</td>
+        <td class="px-3 py-2">${st}</td>
+        <td class="px-3 py-2 text-right tnum">${fmtNum(s.convCount || 0)}</td>
+        <td class="px-3 py-2 text-right tnum">${pend}</td>
+        <td class="px-3 py-2 whitespace-nowrap text-muted-foreground">${s.lastTs ? relTime(s.lastTs) : '—'}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="6" class="px-3 py-8 text-center text-muted-foreground">没有 Agent 来源</td></tr>';
+    // ---- ② 清洗数据 ----
+    $('#opsCleanEvents').textContent = fmtNum(cl.total || 0);
+    $('#opsCleanConvs').textContent = fmtNum(cl.convs || 0);
+    $('#opsCleanLast').textContent = cl.lastTs ? relTime(cl.lastTs) : '—';
+    $('#opsCleanTbody').innerHTML = (cl.sources || []).map(s=>`<tr>
+        <td class="px-3 py-2"><span class="font-medium text-foreground">${esc(s.source)}</span></td>
+        <td class="px-3 py-2 text-right tnum">${fmtNum(s.n || 0)}</td>
+        <td class="px-3 py-2 text-right tnum">${fmtNum(s.convs || 0)}</td>
+      </tr>`).join('') || '<tr><td colspan="3" class="px-3 py-8 text-center text-muted-foreground">没有系统注入事件</td></tr>';
+    // ---- ③ 蒸馏记忆 ----
+    $('#opsDistillMemories').textContent = di.ok === false ? '—' : fmtNum(di.memories || 0);
+    $('#opsDistillLast').textContent = di.maxCreatedAt ? relTime(di.maxCreatedAt) : '—';
+    $('#opsDistillTbody').innerHTML = (di.sources || []).map(s=>`<tr>
+        <td class="px-3 py-2"><span class="font-medium text-foreground">${esc(s.source || '（未知来源）')}</span></td>
+        <td class="px-3 py-2 text-right tnum">${fmtNum(s.n || 0)}</td>
+      </tr>`).join('') || '<tr><td colspan="2" class="px-3 py-8 text-center text-muted-foreground">还没有蒸馏记忆</td></tr>';
+    // ---- ④ 写入记忆 ----
+    $('#opsPushUnits').textContent = fmtNum(pu.units || 0);
+    $('#opsPushCoverage').textContent = (pu.coverage != null) ? ((pu.coverage * 100).toFixed(0) + '%') : '—';
+    $('#opsPushLast').textContent = pu.lastTs ? relTime(pu.lastTs) : '—';
+    const pi = $('#opsPushIssues');
+    if(pu.error){ pi.classList.remove('hidden'); pi.textContent = '索引体检失败：' + pu.error; }
+    else if((pu.issues || []).length){ pi.classList.remove('hidden'); pi.textContent = `索引体检有 ${pu.issues.length} 项：${pu.issues.join('；')}`; }
+    else pi.classList.add('hidden');
+    opsSetButtons(opsJobRunning);
+    reicons();
+  }
+  function opsIngestSubmit(){
+    const picked = $$('.ops-ingest-chk').filter(c=>c.checked && !c.disabled).map(c=>c.dataset.source);
+    const full = !!($('#opsIngestFull') && $('#opsIngestFull').checked);
+    if(!picked.length && !full){ toast('请先勾选要提取的来源（或勾选「整源重扫」扫全部）'); return; }
+    const q = new URLSearchParams();
+    if(picked.length) q.set('sources', picked.join(','));
+    if(full) q.set('full', 'true');
+    const qs = q.toString();
+    adminSubmit('/api/admin/ingest' + (qs ? '?' + qs : ''));
+  }
+  function opsCleanSubmit(){
+    const src = ($('#opsCleanSource') || {}).value || '';
+    const cl = (MOPS.data || {}).clean || {};
+    const row = (cl.sources || []).find(s=>s.source === src);
+    const n = src ? (row ? row.n : 0) : (cl.total || 0);
+    if(!n){ toast('所选来源没有系统注入事件，无需清洗'); return; }
+    showModal({
+      title:'清洗注入数据', iconColor:'error',
+      msg:`将删除数据库中的<b>系统注入事件</b>（TodoWrite / system-reminder 等）共 <b>${fmtNum(n)}</b> 条，并重建 FTS 索引与会话计数。<br>删除后不可恢复；注入内容本就不会写入记忆索引。确认执行？`,
+      confirmText:'确认清洗', confirmClass:'bg-error-solid',
+      onConfirm:()=> adminSubmit('/api/admin/clean' + (src ? '?source=' + encodeURIComponent(src) : '')),
+    });
+  }
+  function opsDistillSubmit(){
+    if(!confirm('将调用 LLM 把原始会话蒸馏为结构化记忆（去噪提炼）。\n\n'
+      +'· 幂等：已蒸馏且内容未变的切片会自动跳过\n'
+      +'· 首次全量可能产生较多 LLM 调用与费用\n\n确认开始？')) return;
+    const q = new URLSearchParams();
+    const src = ($('#opsDistillSource') || {}).value || ''; if(src) q.set('source', src);
+    const lim = parseInt(($('#opsDistillLimit') || {}).value, 10); if(lim > 0) q.set('limit', String(lim));
+    if($('#opsDistillDry') && $('#opsDistillDry').checked) q.set('dryRun', 'true');
+    const qs = q.toString();
+    adminSubmit('/api/admin/distill' + (qs ? '?' + qs : ''));
+  }
+  function opsPushSubmit(){
+    const src = ($('#opsPushSource') || {}).value || '';
+    adminSubmit('/api/admin/push' + (src ? '?source=' + encodeURIComponent(src) : ''));
+  }
+
   // ---- 记忆筛选：状态/来源=下拉多选（与会话页 Agent 面板同式），类型/置信=chips ----
   // 来源选项 = 采集来源 + MCP（Agent 主动写入的原子记忆，source='memory'）
   function memSourceOptions(){
-    return [{v:'memory', label:'MCP', color:'#8B5CF6'}]
+    return [{v:'mcp', label:'MCP 写入', color:'#8B5CF6'},
+            {v:'memory', label:'手动写入', color:'#0EA5E9'}]
       .concat((D.stats.sources||[]).map(s=>({v:s.source, label:s.source, color:s.color})));
   }
   function buildMemFilters(){
@@ -3324,7 +4598,8 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       `<label class="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-muted">
          <input type="checkbox" value="${esc(s.v)}" class="mem-source-chk h-3.5 w-3.5 rounded border-border text-primary">
          <span class="chip" style="background:${s.color}1f;color:${s.color}">${esc(s.label)}</span>
-         ${s.v==='memory'?'<span class="ml-auto text-[10px] text-muted-foreground">Agent 主动写入</span>':''}
+         ${s.v==='mcp'?'<span class="ml-auto text-[10px] text-muted-foreground">memory_save</span>'
+           :(s.v==='memory'?'<span class="ml-auto text-[10px] text-muted-foreground">仅召回索引</span>':'')}
        </label>`).join('');
     $('#memTypeChips').innerHTML = MEM_TYPES.map(([v,label])=>
       `<span class="mchip" data-fam="type" data-val="${v}">${label}</span>`).join('');
@@ -3374,7 +4649,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       chip.classList.remove('hidden'); chip.classList.add('inline-flex');
       const x=$('#memConvClear');
       if(x) x.onclick=()=>{ MEMF.sessionUid=null; MEMF.conversationId=null;
-        MEMF.convLabel=''; MEMF.page=1; syncMemConvChip();
+        MEMF.convLabel=''; MEMF.page=1; syncMemConvChip(); syncHash();
         loadMemories().catch(()=>{}); };
     }else{
       chip.classList.add('hidden'); chip.classList.remove('inline-flex');
@@ -3448,8 +4723,10 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       MEMF.statuses=new Set(['new','similar']); MEMF.srcNone=false;
       MEMF.q=''; MEMF.sort='time'; MEMF.sortDir=-1;
       MEMF.sessionUid=null; MEMF.conversationId=null; MEMF.convLabel='';
+      MEMF.includeExpired=false;
+      const iexp=$('#memIncludeExpired'); if(iexp) iexp.checked=false;
       MEMF.page=1; MEMF.expanded.clear();
-      syncMemFilters(); loadMemories().catch(()=>{});
+      syncMemFilters(); syncHash(); loadMemories().catch(()=>{});
       toast('已重置记忆筛选');
     };
     $('#memFirstPage').onclick=()=>{ if(MEMF.page>1){ MEMF.page=1; loadMemories().catch(()=>{}); } };
@@ -3460,20 +4737,45 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(MEMF.page<pages){ MEMF.page=pages; loadMemories().catch(()=>{}); }
     };
     $('#memPageSize').onchange=e=>{ MEMF.pageSize=+e.target.value; MEMF.page=1; loadMemories().catch(()=>{}); };
+    // 「含过期」开关：只换过滤口径，其它筛选一律不动（切换要回到第 1 页，
+    // 否则停在"过期的第 3 页"而结果集已经变短）
+    $('#memIncludeExpired').onchange=e=>{
+      MEMF.includeExpired=!!e.target.checked; MEMF.page=1;
+      MEMF.expanded.clear();
+      loadMemories().catch(()=>{});
+    };
     // 行内操作（事件委托）：⭐加权 / 👍👎反馈 / 跳会话 / 行点击展开详情
     $('#memTbody').addEventListener('click', e=>{
+      // 真链接（新标签页跳转）交给浏览器默认行为：若继续走 toggleMemDetail 会重渲染表格
+      // 把 <a> 移出 DOM，默认导航随之被取消
+      if(e.target.closest('a')) return;
+      // TTL 动作（P1b-3）先于行点击判定 —— 否则会被 toggleMemDetail 一起吞掉
+      const ex=e.target.closest('button[data-expire]');
+      if(ex){ expireMemory(Number(ex.dataset.expire), ex.dataset.act,
+                           Number(ex.dataset.days||0)); return; }
       const w=e.target.closest('button[data-weight]');
       if(w){ const tr=w.closest('tr[data-memrow]');
              if(w.dataset.unit) setWeight('unit:'+w.dataset.unit, w.dataset.weight, tr && tr.dataset.memrow); return; }
       const btn=e.target.closest('button[data-score]');
       if(btn){ const tr=btn.closest('tr[data-memrow]');
                if(btn.dataset.unit) scoreViaEngine('unit:'+btn.dataset.unit, btn.dataset.score, tr && tr.dataset.memrow); return; }
-      const go=e.target.closest('[data-goconv]');
-      if(go){ e.preventDefault(); gotoConversation(go.dataset.source, go.dataset.convid, go.dataset.turn||''); return; }
       const tr=e.target.closest('tr[data-memrow]');
       if(tr) toggleMemDetail(tr.dataset.memrow);
     });
-    $('#engineKw').addEventListener('keydown',e=>{ if(e.key==='Enter'){ const q=e.target.value.trim(); if(q) engineSearch(q); } });
+    // 检索记忆子页（2026-12-15）：回车 / 点「检索」→ engineSearch；4 个筛选变化时如已检索过则自动重跑
+    $('#engineKw').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); engineSearch(e.target.value); } });
+    if($('#engineSearchBtn')) $('#engineSearchBtn').onclick = ()=>engineSearch($('#engineKw').value);
+    ['engineKind','engineSource','engineOrigin','engineTop'].forEach(id=>{
+      const el=$('#'+id); if(el) el.addEventListener('change', ()=>{ if(ENG.ran || ($('#engineKw').value||'').trim()) engineSearch($('#engineKw').value); });
+    });
+    if($('#engineResetBtn')) $('#engineResetBtn').onclick = ()=>{
+      ['engineKind','engineSource','engineOrigin'].forEach(id=>{ const el=$('#'+id); if(el) el.value=''; });
+      const t=$('#engineTop'); if(t) t.value='20';
+      if((ENG.q||'').trim()) engineSearch(ENG.q); else { ENG.ran=false; ENG.matched=0; $('#engineHits').classList.add('hidden'); $('#engineMeta').textContent=''; }
+    };
+    // 写入记忆子页（2026-12-15）：写入方式切换 + 提交
+    $$('input[name="memWriteSource"]').forEach(r=>r.addEventListener('change', memWriteSyncSource));
+    if($('#memWriteSubmit')) $('#memWriteSubmit').onclick = memWriteSubmit;
     pollEngineStatus();                          // 立即探一次索引状态（按钮置灰）
     setInterval(pollEngineStatus, 15000);        // 之后每 15s 自动刷新
   }
@@ -3490,7 +4792,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     if(MEMF.statuses.size===0 || MEMF.srcNone){
       MEMF.items=[]; MEMF.total=0; MEMF.stats={};
       renderMemTable(); renderMemStats();
-      const tc=$('#tabMemCount'); if(tc) tc.textContent='0';
+      // 侧栏徽章是**全量**记忆数，不随筛选清零（2026-12-15 修：此前筛到 0 条会把徽章也改成 0）
       return;
     }
     const p = new URLSearchParams();
@@ -3509,6 +4811,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     if(MEMF.conversationId) p.set('conversationId', MEMF.conversationId);
     else if(MEMF.sessionUid!=null) p.set('sessionUid', MEMF.sessionUid);
     p.set('page', MEMF.page); p.set('page_size', MEMF.pageSize);
+    if(MEMF.includeExpired) p.set('includeExpired','1');
     try{
       const r = await fetchWithTimeout('/api/memories?'+p.toString(), {}, 15000);
       if(!r.ok) throw new Error('HTTP '+r.status);
@@ -3516,13 +4819,41 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(mySeq!==MEMF.seq) return;                 // 过期响应丢弃
       MEMF.items = d.items||[]; MEMF.total = d.total||0;
       MEMF.stats = d.stats||{}; MEMF.pageSize = d.pageSize||MEMF.pageSize;
+      MEMF.allTotal = (d.allTotal!=null ? d.allTotal : MEMF.total)||0;
       const pages = Math.max(1, Math.ceil(MEMF.total/MEMF.pageSize));
       if(MEMF.page>pages) MEMF.page = pages;
       renderMemTable(); renderMemStats();
-      const tc=$('#tabMemCount'); if(tc) tc.textContent = fmtNum(MEMF.total);
+      // 「含过期」角标：过期条数不受开关影响（不勾永远看不到，就永远不知道
+      // 有东西到期了）→ 一直在，为 0 时隐藏。
+      const nExp=Number((MEMF.stats||{}).expired||0);
+      const expBadge=$('#memExpiredCount');
+      if(expBadge){ expBadge.textContent=fmtNum(nExp); expBadge.classList.toggle('hidden', !nExp); }
+      const tc=$('#tabMemCount'); if(tc) tc.textContent = fmtNum(MEMF.allTotal);
     }catch(e){
       if(mySeq===MEMF.seq) toast('记忆加载失败：'+(e.message||e));
     }
+  }
+  // TTL 动作（P1b-3）：取消过期 / 续期。取消是**二次确认**的（用户以为它会
+  // 立刻回到召回面，实际要等下次增量/sync 补投影），所以服务端回
+  // needs_reproject 时必须如实提示，否则"点了没反应"会被当成 bug。
+  async function expireMemory(mid, action, days){
+    if(memOpBusy) return;
+    const label = action==='clear' ? '取消过期' : `续期 ${days} 天`;
+    if(action==='clear' && !confirm(
+        `取消 #${mid} 的过期时间（变永久）？\n\n账本不会删；但它要等下次增量/sync 才会重新投影进召回面。`)) return;
+    memOpBusy=true;
+    try{
+      const r=await fetchWithTimeout('/api/memories/'+mid+'/expire', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action, days})}, 15000);
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok) throw new Error(d.detail||('HTTP '+r.status));
+      toast(d.needs_reproject
+        ? `${label}成功；投影待下次增量/sync 补回召回面`
+        : `${label}成功`);
+      loadMemories().catch(()=>{});
+    }catch(e){ toast(`${label}失败：`+(e.message||e)); }
+    finally{ memOpBusy=false; }
   }
   function memScore(it){
     const mv=(typeof it.manual_value==='number') ? it.manual_value : null;
@@ -3567,17 +4898,40 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         ? `<span class="text-[10px] font-semibold ${it.confidence==='high'?'text-emerald-500':(it.confidence==='medium'?'text-amber-500':'text-muted-foreground')}">${{high:'高',medium:'中',low:'低'}[it.confidence]||esc(it.confidence)}</span>`
         : '<span class="text-[10px] text-muted-foreground/50">—</span>';
       const statusChip = `<span class="rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold ${it.status==='new'?'text-primary':(it.status==='similar'?'text-muted-foreground':'text-muted-foreground/70')}">${MEM_STATUS_LABEL[it.status]||esc(it.status)}</span>`;
-      // 来源会话：仅在采集库确有该会话时可点（MCP 原子记忆的占位会话 'mcp'
-      // 无真实会话，点击会 404——必须不可点）
+      // 来源会话（**一列承载两种来源，二者互斥**）：
+      //   · 项目桶（project_name）→ MCP 直写记忆的主信息：这条属于哪个项目
+      //   · 统一会话（conversation_title）→ 蒸馏记忆，可点击跳转
+      // 为什么合并：两者在全库 **0 条重叠**（蒸馏走后者、MCP 直写走前者），
+      // 拆成两列等于每行固定有一列是空的。
+      // 只有统一会话可点：项目桶/DSH 会话都不在统一会话库里，点了会 404。
+      const sid = String(it.source_session_id || '');
+      const pname = String(it.project_name || '');
       const convCell = (it.conversation_id && it.has_conversation)
-        ? `<a href="#" data-goconv="1" data-source="${esc(it.source)}" data-convid="${esc(it.conversation_id)}" data-turn="${esc(it.turn_key||'')}"
-              class="text-primary hover:underline" title="${esc(it.conversation_title||it.conversation_id)}${it.turn_key?'（点击打开会话并定位该轮）':''}">${esc((it.conversation_title||it.conversation_id).slice(0,24))}${it.turn_key?' <span class="text-[9px] text-muted-foreground">↗</span>':''}</a>`
+        ? `<a href="${convHref(it.source, it.conversation_id, it.turn_key||'')}" target="_blank" rel="noopener noreferrer"
+              class="text-primary hover:underline" title="${esc(it.conversation_title||it.conversation_id)}${it.turn_key?'（新标签页打开会话并定位该轮）':''}">${esc((it.conversation_title||it.conversation_id).slice(0,24))}${it.turn_key?' <span class="text-[9px] text-muted-foreground">↗</span>':''}</a>`
+        : (pname
+            ? `<span class="chip" style="background:#0EA5E91f;color:#0E7490" title="项目：${esc(it.conversation_id)}${sid?'\n写入会话：'+esc(sid):''}">${esc(pname)}</span>`
+            : (sid
+                ? `<span class="mono text-[10px] text-foreground" title="Agent 写入会话（不在统一会话库，无法跳转）：${esc(sid)}">${esc(sid.length>26 ? sid.slice(0,25)+'…' : sid)}</span>`
+                : (it.source==='memory'
+                    ? '<span class="text-[10px] text-muted-foreground" title="手动写入：只写召回 units，不进蒸馏账本 / wiki">（手动写入 · 无会话）</span>'
+                    : (it.source==='mcp'
+                        ? '<span class="text-[10px] text-muted-foreground" title="MCP 写入的原子记忆（memory_save / 面板 MCP 路径），未记录来源会话">（MCP 写入 · 无会话）</span>'
+                        : '<span class="text-[10px] text-muted-foreground">（无对应会话）</span>'))));
+      const srcCell = it.source==='mcp'
+        ? '<span class="chip" style="background:#8B5CF61f;color:#8B5CF6" title="MCP 写入（memory_save / 面板 MCP 路径）">MCP 写入</span>'
         : (it.source==='memory'
-            ? '<span class="text-[10px] text-muted-foreground" title="Agent 通过 MCP 主动写入的原子记忆，无原始会话">（MCP 写入 · 无会话）</span>'
-            : '<span class="text-[10px] text-muted-foreground">（无对应会话）</span>');
-      const srcCell = it.source==='memory'
-        ? '<span class="chip" style="background:#8B5CF61f;color:#8B5CF6" title="Agent 通过 MCP 主动写入">MCP</span>'
-        : srcTag(it.source);
+            ? '<span class="chip" style="background:#0EA5E91f;color:#0EA5E9" title="手动写入：只写召回 units，不进蒸馏账本 / wiki">手动写入</span>'
+            : srcTag(it.source));
+      // 过期徽章（P1b-3）：`expired` 由服务端派生（服务端只算一次，前端不算时区）。
+      // expires_at=0/缺省 = 永不过期 → 显示淡横线：列要恒在，否则"有没有设 TTL"
+      // 这件事在表格里看不出来（空列比伪值诚实）。
+      const expAt = Number(it.expires_at || 0);
+      const expireCell = !expAt
+        ? '<span class="text-[10px] text-muted-foreground/40">—</span>'
+        : `<span class="rounded px-1.5 py-0.5 text-[10px] font-semibold ${it.expired?'bg-error-soft text-error':'bg-muted text-muted-foreground'}"
+             title="${it.expired?'已过期：已退出召回与 wiki 编译输入（账本仍在，可取消或续期）':'到期后退出召回与 wiki 编译输入'}">${
+             it.expired?'已过期':new Date(expAt*1000).toLocaleDateString('sv-SE')}</span>`;
       const content = esc((it.content||'').replace(/\s+/g,' ').slice(0,150));
       const topic = it.topic ? `<span class="font-semibold text-foreground">${esc(it.topic)}</span><span class="mx-1 text-muted-foreground/40">·</span>` : '';
       const tr=el('tr','cursor-pointer border-b border-border/60 hover:bg-muted/40'+(MEMF.expanded.has(key)?' mem-row-expand':''));
@@ -3588,14 +4942,15 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         <td class="px-3 py-2.5 whitespace-nowrap">${confChip}</td>
         <td class="px-3 py-2.5 whitespace-nowrap">${statusChip}</td>
         <td class="px-3 py-2.5 whitespace-nowrap">${srcCell}</td>
-        <td class="px-3 py-2.5 max-w-[210px]"><div class="truncate">${convCell}</div></td>
+        <td class="px-3 py-2.5 max-w-[240px]"><div class="truncate">${convCell}</div></td>
         <td class="px-3 py-2.5 whitespace-nowrap text-muted-foreground" title="${fmtTime(it.created_at)}">${relTime(it.created_at)}</td>
+        <td class="px-3 py-2.5 whitespace-nowrap">${expireCell}</td>
         <td class="px-3 py-2.5 whitespace-nowrap text-right">${vChip}</td>
         <td class="px-3 py-2.5 whitespace-nowrap text-right">${starBtn}${scoreBtns}</td>`;
       tb.appendChild(tr);
       if(MEMF.expanded.has(key)){
         const dtr=el('tr','mem-row-expand');
-        dtr.innerHTML = `<td colspan="9" class="px-4 py-3">
+        dtr.innerHTML = `<td colspan="10" class="px-4 py-3">
           <div class="rounded-lg border border-border bg-background p-3">
             <div class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">记忆全文</div>
             <div class="mt-1 whitespace-pre-wrap text-[12.5px] leading-relaxed text-foreground">${esc(it.content||'')}</div>
@@ -3604,17 +4959,29 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
               ${it.topic?`<span>主题 <b class="text-foreground">${esc(it.topic)}</b></span>`:''}
               <span>置信 <b class="text-foreground">${esc(it.confidence||'—')}</b></span>
               <span>状态 <b class="text-foreground">${MEM_STATUS_LABEL[it.status]||esc(it.status)}</b></span>
-              <span>来源 <b class="text-foreground">${it.source==='memory'?'MCP 写入':esc(it.source)}</b></span>
+              <span>来源 <b class="text-foreground">${it.source==='memory'?'手动写入':(it.source==='mcp'?'MCP 写入':esc(it.source))}</b></span>
               ${it.model?`<span>蒸馏模型 <b class="text-foreground">${esc(it.model)}</b></span>`:''}
               <span>创建 <b class="text-foreground">${fmtTime(it.created_at)}</b></span>
               ${it.unit_id!=null?`<span>召回单元 <b class="text-foreground">unit:${it.unit_id}</b></span>`:'<span class="text-warning">未投影（不在召回面）</span>'}
               ${it.dedup_of?`<span>判重指向 <b class="text-foreground">#${it.dedup_of}</b></span>`:''}
               ${it.session_uid!=null?`<span>会话UID <b class="text-foreground">#${it.session_uid}</b></span>`:''}
+              ${it.source_session_id?`<span>写入会话 <b class="text-foreground mono">${esc(it.source_session_id)}</b></span>`:''}
+              ${expAt?`<span>过期 <b class="text-foreground">${it.expired?'已到期（'+fmtTime(expAt)+'）':fmtTime(expAt)}</b></span>`:''}
             </div>
             ${it.turn_key?`<div class="mt-1.5 text-[10.5px] text-muted-foreground">轮次锚 <span class="mono">${esc(it.turn_key)}</span></div>`:''}
             <div class="mt-2.5 flex flex-wrap gap-2">
-              ${(it.conversation_id && it.has_conversation)?`<button class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-muted" data-goconv="1" data-source="${esc(it.source)}" data-convid="${esc(it.conversation_id)}" data-turn="${esc(it.turn_key||'')}"><i data-lucide="messages-square" class="h-3 w-3 text-primary"></i>打开原始会话${it.turn_key?'（定位该轮）':''}</button>`
-                :(it.source==='memory'?'<span class="text-[10.5px] text-muted-foreground">Agent 通过 MCP 主动写入的原子记忆，无原始会话</span>':'<span class="text-[10.5px] text-muted-foreground">原始会话已不在采集库（可能已删除）</span>')}
+              ${(it.conversation_id && it.has_conversation)?`<a class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-muted" href="${convHref(it.source, it.conversation_id, it.turn_key||'')}" target="_blank" rel="noopener noreferrer" title="在新标签页打开原始会话"><i data-lucide="messages-square" class="h-3 w-3 text-primary"></i>打开原始会话${it.turn_key?'（定位该轮）':''}</a>`
+                 :(it.source==='memory'?'<span class="text-[10.5px] text-muted-foreground">手动写入的记忆：只写召回 units，无原始会话</span>'
+                   :(it.source==='mcp'?'<span class="text-[10.5px] text-muted-foreground">MCP 写入的原子记忆，无原始会话</span>'
+                   :'<span class="text-[10.5px] text-muted-foreground">原始会话已不在采集库（可能已删除）</span>'))}
+              ${(it.origin==='distilled' && it.id)?`<span class="ml-auto flex gap-2">
+                <button class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-muted"
+                        data-expire="${it.id}" data-act="renew" data-days="30"
+                        title="从当前时刻起续期 30 天（不叠加旧到期时间）"><i data-lucide="alarm-clock" class="h-3 w-3 text-warning"></i>续期 30 天</button>
+                <button class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-muted"
+                        data-expire="${it.id}" data-act="clear"
+                        title="取消过期（变永久；账本不删，下次增量会把投影补回召回面）"><i data-lucide="alarm-clock-off" class="h-3 w-3 text-muted-foreground"></i>取消过期</button>
+              </span>`:''}
             </div>
           </div></td>`;
         tb.appendChild(dtr);
@@ -3650,12 +5017,6 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       throw e;
     }finally{ clearTimeout(t); }
   }
-  function fillAdminSource(){
-    const sel=$('#adminSource'); const cur=sel.value;
-    sel.innerHTML='<option value="">全部 Agent</option>'
-      +(D.stats.sources||[]).map(s=>`<option value="${esc(s.source)}">${esc(s.source)}</option>`).join('');
-    sel.value=cur;
-  }
   function adminRender(j){
     // 基础状态先行（最可靠）：spinner 显隐 / 按钮禁用 / 提示隐藏——
     // 独立于细节渲染，任何渲染异常都不会再卡住 loading
@@ -3664,10 +5025,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     const jobBar=$('#jobBar'); if(jobBar) jobBar.classList.toggle('hidden', !j);  // 无任务收起全局任务条
     state.classList.toggle('hidden', !busy);
     state.classList.toggle('inline-flex', busy);
-    $('#adminIngestBtn').disabled = busy;
-    $('#adminDistillBtn').disabled = busy || !lastEngineOnline;
-    $('#adminPushBtn').disabled = busy || !lastEngineOnline;
-    $('#adminCleanBtn').disabled = busy;
+    opsSetButtons(busy);     // 记忆操作四子页的按钮禁用态（busy / 采集关闭 / 索引离线）
     warn.classList.add('hidden');
     if(!j){
       $('#adminJobBar').style.width='0%'; $('#adminJobPct').textContent='';
@@ -3718,6 +5076,14 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         else if(j.output!==undefined && j.output!==''){ out.textContent=j.output.split('\n').slice(-300).join('\n'); out.classList.remove('hidden'); }
         else out.classList.add('hidden');
       }
+      // 记忆操作页的「本次操作输出」与全局任务条同源（同一份 job.output）
+      const oo=$('#opsOut'), on=$('#opsOutName');
+      if(on && j.name) on.textContent='· '+j.name;
+      if(oo){
+        const txt=(j.output || (j.error ? ('任务失败：'+j.error) : '') || '');
+        if(txt){ oo.textContent=txt.split('\n').slice(-200).join('\n'); oo.classList.remove('hidden');
+                 const oe=$('#opsOutEmpty'); if(oe) oe.classList.add('hidden'); oo.scrollTop=oo.scrollHeight; }
+      }
     }catch(e){ /* 细节渲染异常不致命（基础状态已先行处理） */ }
   }
   // 数据操作轮询：自愈循环——任何请求异常都不中断轮询（避免 UI 冻结在
@@ -3743,6 +5109,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
         }
         // wiki 运维任务（增量更新/补跑/批次推进）结束后刷新运维面板
         if(OPS.afterJob){ const fn=OPS.afterJob; OPS.afterJob=null; try{ fn(); }catch(e){} }
+        if(j && MOPS.data) opsLoad();   // 记忆操作任务到终态 → 四子页的现状数字一起刷新
         return;
       }
       // 运行中：显示已运行时长；超 10 分钟提醒可能卡住；请求异常提示重试中
@@ -3757,15 +5124,13 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       await wait();
     }
   }
-  async function adminSubmit(ep){
+  async function adminSubmit(url){
     pollSeq++;                          // 作废旧轮询链
-    const src=$('#adminSource').value;
-    const url=ep+(src?'?source='+encodeURIComponent(src):'');
     try{
       const r = await fetchWithTimeout(url, {method:'POST'}, 10000);
       const d = await r.json().catch(()=>({}));
       if(r.status===409 || r.status===503){ toast(typeof d.detail==='string'?d.detail:'操作被拒绝'); adminPoll(); return; }
-      if(!r.ok){ toast('提交失败'); return; }
+      if(!r.ok){ toast(typeof d.detail==='string'?d.detail:'提交失败'); return; }
       toast('任务已提交');
       adminPoll();
     }catch(e){ toast('提交失败：'+(e.message||e)); }
@@ -3778,7 +5143,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(!r.ok) return;
       const s=await r.json();
       lastEngineOnline=!!(s.online && !s.auth_required);
-      $('#adminPushBtn').disabled = !lastEngineOnline;     // 索引不可用时写入/评分按钮置灰
+      opsSetButtons(opsJobRunning);     // 索引不可用时「写入记忆」按钮置灰
       const sig=JSON.stringify([s.online, s.auth_required, (s.summary||{}).traces]);
       if(sig===lastEngineSig) return;                       // 无变化不重绘（避免闪烁）
       lastEngineSig=sig;
@@ -3797,41 +5162,18 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     $('#srcLabel').textContent = `${D.meta.dbPath || ''}`;
     document.title = `AgentMemHub 记忆面板 (${D.meta.totalConversations})`;
     updateStatsHead(D.meta); updateSummary();
-    renderStats(); renderCharts(); renderTable();
-    fillAdminSource(); buildMemFilters(); reicons();
+    renderTable();
+    fillOpsSources(); buildMemFilters(); reicons();
+    if(MOPS.data) opsLoad().catch(()=>{});
     if(!silent) toast('数据已刷新');
   }
-  // ---- 统一操作日志（面板控制/任务执行）----
-  let logsTmr=null, logsVisible=false;
-  async function loadLogs(){
-    try{
-      const d=await (await fetchWithTimeout('/api/logs?limit=100',{},8000)).json();
-      const box=$('#logsOut');
-      box.textContent=(d.logs||[]).map(l=>{
-        const t=new Date((l.ts||0)*1000); const p=n=>String(n).padStart(2,'0');
-        return `[${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}] ${(l.level||'info').toUpperCase().padEnd(5)} [${l.actor||'web'}] ${l.msg}`;
-      }).join('\n')||'（暂无日志）';
-    }catch(e){}
-  }
-  function toggleLogs(){
-    logsVisible=!logsVisible;
-    $('#logsPanel').classList.toggle('hidden', !logsVisible);
-    if(logsVisible){
-      loadLogs();
-      clearInterval(logsTmr); logsTmr=setInterval(loadLogs,8000);   // 打开时每 8s 自动刷新
-      reicons();
-    }else{
-      clearInterval(logsTmr); logsTmr=null;
-    }
-  }
-
   function updateStatsHead(meta){
     $('#srcLabel').textContent = `${fmtNum(meta.totalConversations)} 会话 · ${fmtNum(meta.totalEvents)} 事件 · 来源 ${D.stats.sources.length} 个 Agent`;
-    $('#statConv').textContent = fmtNum(meta.totalConversations);
-    $('#statEvt').textContent  = fmtNum(meta.totalEvents);
-    $('#statTool').textContent = fmtNum(meta.toolCalls);
-    $('#statModel').textContent= fmtNum(meta.modelsCount);
-    $('#statWs').textContent   = fmtNum(meta.workspacesCount);
+    // 2026-12-15 视图瘦身：原来的 5 张大统计卡 + 2 张图已移除，数字收敛成一行小字
+    const line = $('#convSummaryLine');
+    if(line) line.textContent = `${fmtNum(meta.totalConversations)} 个会话 · ${fmtNum(meta.totalEvents)} 条事件 · `
+      + `${fmtNum(meta.toolCalls)} 次工具调用 · ${fmtNum(meta.modelsCount)} 个模型 · `
+      + `${fmtNum(meta.workspacesCount)} 个工作区 · 来源 ${D.stats.sources.length} 个 Agent`;
     const tc=$('#tabConvCount'); if(tc) tc.textContent = fmtNum(D.conversations.length);
   }
 
@@ -3865,14 +5207,16 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     // 全不选语义 = 空结果（所见即所选）
     if((allSrc.length && incSrc.length===0) || (allWs.length && incWs.length===0)){
       filtered=[]; page=1;
-      renderStats(); renderCharts(); renderTable();
+      renderTable();
       updateSummary();
       $('#emptyMsg').textContent='当前未选择任何 Agent / 工作空间';
       return;
     }
     const params=new URLSearchParams();
     params.set('sources', incSrc.join(','));
-    if(incWs.length && incWs.length<allWs.length) params.set('workspaces', incWs.join(','));
+    // 后端参数名是 `workspace`（单数）；写成 `workspaces` 会被 FastAPI
+    // 当成未知查询参数**静默忽略** ⇒ 筛选不生效但界面仍显示"已选 N 个"。
+    if(incWs.length && incWs.length<allWs.length) params.set('workspace', incWs.join(','));
     // 时间段：自定义精确区间优先；否则近 N 天
     if(F.time==='custom' && F.dateFrom!=null){
       params.set('dateFrom', Math.floor(F.dateFrom));
@@ -3887,7 +5231,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(mySeq!==reqSeq) return;               // 过期响应丢弃
       filtered = d.items;
       page = 1;
-      renderStats(); renderCharts(); renderTable();
+      renderTable();
       updateSummary();
     }catch(e){
       if(mySeq===reqSeq) toast('查询失败：'+e.message);
@@ -3955,10 +5299,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   function fmtDate(ts){ const d=new Date(ts*1000); const p=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`; }
 
   function bindStaticEvents(){
-    $('#tabConvs').onclick=()=>switchTab('convs');       // 标签页：统一会话
-    $('#tabMems').onclick=()=>switchTab('memories');     // 标签页：记忆报表
-    $('#tabWiki').onclick=()=>switchTab('wiki');         // 标签页：wiki知识库
-  $('#tabSettings').onclick=()=>switchTab('settings'); // 标签页：设置（只读配置）
+    // 左侧导航的点击都绑在 navInit() 里（#sideMenu 的 data-tab / data-wiki-sub）
     $('#agentOptions').addEventListener('change',e=>{ if(e.target.classList.contains('src-chk')){ const v=e.target.value; if(e.target.checked)F.sources.delete(v); else F.sources.add(v); updateFilterChips(); markDirty(); } });
     $('#wsOptions').addEventListener('change',e=>{ if(e.target.classList.contains('ws-chk')){ const v=e.target.value; if(e.target.checked)F.cwds.delete(v); else F.cwds.add(v); updateFilterChips(); markDirty(); } });
     $('[data-act="agent-all"]').onclick=()=>{ $$('.src-chk').forEach(c=>{c.checked=true;});F.sources.clear();updateFilterChips();markDirty(); };
@@ -3983,121 +5324,14 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     };
     $('#prevPage').onclick=()=>{if(page>1){page--;renderTable();}};
     $('#nextPage').onclick=()=>{if(page*pageSize<filtered.length){page++;renderTable();}};
-    // 记忆索引板块
-    $('#engineKw').addEventListener('keydown',e=>{ if(e.key==='Enter'){ const q=e.target.value.trim(); if(q) engineSearch(q); } });
-    // 数据操作：提取入库 / 写入记忆（提交后台任务并轮询状态）
-    $('#adminIngestBtn').onclick=()=>adminSubmit('/api/admin/ingest');
-    // 蒸馏记忆：需 LLM 已配置；幂等，可反复执行（已完成切片自动跳过）
-    $('#adminDistillBtn').onclick=()=>{
-      if(!confirm('将调用 LLM 把原始会话蒸馏为结构化记忆（去噪提炼）。\n\n'
-        +'· 幂等：已蒸馏且内容未变的切片会自动跳过\n'
-        +'· 首次全量可能产生较多 LLM 调用与费用\n\n确认开始？')) return;
-      adminSubmit('/api/admin/distill');
-    };
-    $('#adminPushBtn').onclick=()=>adminSubmit('/api/admin/push');
-    // 清洗数据：破坏性操作，先弹确认
-    $('#adminCleanBtn').onclick=()=>{
-      showModal({
-        title:'清洗注入数据', iconColor:'error',
-        msg:'将删除数据库中的<b>系统注入事件</b>（TodoWrite / system-reminder 等），并重建 FTS 索引与会话计数。<br>删除后不可恢复；注入内容本就不会写入记忆索引。确认执行？',
-        confirmText:'确认清洗', confirmClass:'bg-error-solid', onConfirm:()=>adminSubmit('/api/admin/clean'),
-      });
-    };
-    fillAdminSource();                       // Agent 筛选下拉（全部 + 各源）
+    // 记忆索引板块：engineKw 的监听已在 bindMemEvents() 绑定（此处不再重复绑定，避免一次回车两次检索）
     adminPoll();                             // 页面加载时恢复可能仍在进行中的任务
-    $('#logsToggleBtn').onclick=toggleLogs;  // 操作日志面板
-    $('#logsRefreshBtn').onclick=loadLogs;
-    $('#drawerToMemBtn').onclick=()=>{       // 抽屉 → 记忆报表（该会话的记忆）
-      if(!curConv) return;
-      gotoMemories({sessionUid:curConv.sessionUid, conversationId:curConv.id,
-                    source:curConv.source, title:curConv.title||curConv.id});
-    };
+    // #drawerToMemBtn 现在是 <a target="_blank">：href 在 openDrawer() 里按当前会话重算
   }
   // P1 修复：原改写时遗漏此定义，导致勾选/删除触发 "updateBatchBtn is not defined"
   function updateBatchBtn(){
     const n=selectedKeys.size, b=$('#batchDelBtn');
     b.classList.toggle('hidden',n===0); b.classList.toggle('inline-flex',n>0);
-  }
-
-  // ---- stats over in-memory filtered set ----
-  function renderStats(){
-    const evSum=filtered.reduce((a,c)=>a+(c.eventCount||0),0);
-    let toolCnt=0;
-    filtered.forEach(c=>{ const roles=c.roles||[]; toolCnt+=roles.filter(x=>x==='tool').length; });
-    const models=new Set(filtered.map(c=>c.model).filter(Boolean));
-    const wss=new Set(filtered.map(c=>c.workspace).filter(Boolean));
-    $('#statConv').textContent=fmtNum(filtered.length);
-    $('#statEvt').textContent=fmtNum(evSum);
-    $('#statTool').textContent=fmtNum(toolCnt);
-    $('#statModel').textContent=fmtNum(models.size);
-    $('#statWs').textContent=fmtNum(wss.size);
-    $('#resultCount').textContent=`匹配 ${fmtNum(filtered.length)} 条会话`;
-  }
-
-  // ---- charts ----
-  function renderCharts(){
-    const trend={};
-    filtered.forEach(c=>{ if(!c.createdAt)return; const d=new Date(c.createdAt*1000); const k=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; trend[k]=(trend[k]||0)+1; });
-    const last14=Object.entries(trend).sort((a,b)=>a[0].localeCompare(b[0])).slice(-14);
-    const dates=last14.map(x=>x[0]);                       // 完整 'YYYY-MM-DD'（拖拽反查用）
-    const labels=dates.map(d=>d.slice(5));                 // 显示 'MM-DD'
-    const data=last14.map(x=>x[1]);
-    const pieMap={}; filtered.forEach(c=>{pieMap[c.source]=(pieMap[c.source]||0)+1;});
-    const pieLabels=Object.keys(pieMap); const pieData=Object.values(pieMap); const pieColors=pieLabels.map(s=>(SRC_COLOR())[s]||'#64748B');
-    const grid='rgba(148,163,184,0.18)'; const tick='#94A3B8';
-    if(trendChart){ trendChart.data.labels=dates; trendChart.data.datasets[0].data=data; trendChart.__dates=dates; trendChart.update(); }
-    else{
-      trendChart=new Chart($('#trendChart'),{type:'line',data:{labels:dates,datasets:[{data,borderColor:'#4F46E5',backgroundColor:'rgba(79,70,229,0.12)',fill:true,tension:0.35,pointRadius:3,pointBackgroundColor:'#4F46E5',borderWidth:2}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{title:items=>items[0]?.label||''}}},scales:{x:{grid:{color:grid},ticks:{color:tick,maxRotation:0,autoSkipPadding:12,callback:(v,i)=>labels[i]}},y:{grid:{color:grid},ticks:{color:tick,precision:0},beginAtZero:true}}}});
-      trendChart.__dates=dates;
-    }
-    if(pieChart){ pieChart.data.labels=pieLabels; pieChart.data.datasets[0].data=pieData; pieChart.data.datasets[0].backgroundColor=pieColors; pieChart.update(); }
-    else{
-      pieChart=new Chart($('#pieChart'),{type:'doughnut',data:{labels:pieLabels,datasets:[{data:pieData,backgroundColor:pieColors,borderWidth:2,borderColor:getComputedStyle(document.documentElement).getPropertyValue('--as-card')}]},options:{responsive:true,maintainAspectRatio:false,cutout:'58%',onClick:onPieClick,plugins:{legend:{position:'right',labels:{boxWidth:10,font:{size:10},color:tick,filter:()=>true}},tooltip:{callbacks:{label:c=>` ${c.label}: ${c.parsed} 会话（点击筛选）`}}}}});
-    }
-  }
-  // 饼图点击 → 自动筛选该 Agent（仅保留它）
-  function onPieClick(evt, els){
-    if(!els || !els.length || !pieChart) return;
-    const src=pieChart.data.labels[els[0].index];
-    if(!src) return;
-    const all=D.stats.sources.map(s=>s.source);
-    F.sources.clear();
-    all.forEach(s=>{ if(s!==src) F.sources.add(s); });
-    syncSourceChecks(); updateFilterChips(); clearDirty(); applyFilters();
-    toast(`已筛选 Agent：${src}（点重置或「应用筛选」恢复）`);
-  }
-  // 趋势图拖拽框选日期区间 → 触发自定义时间段筛选
-  function bindTrendDrag(){
-    const box=$('#trendBox'), rect=$('#dragRect');
-    let start=null, cur=null;
-    box.addEventListener('pointerdown',e=>{ if(!trendChart||!trendChart.scales.x) return; start=e.clientX; cur=e.clientX; box.setPointerCapture&&box.setPointerCapture(e.pointerId); });
-    box.addEventListener('pointermove',e=>{ if(start==null) return; cur=e.clientX;
-      const b=box.getBoundingClientRect();
-      const x0=Math.min(start,cur)-b.left, x1=Math.max(start,cur)-b.left;
-      if(x1-x0<5){ rect.classList.add('hidden'); return; }
-      rect.classList.remove('hidden'); rect.style.left=x0+'px'; rect.style.width=(x1-x0)+'px';
-    });
-    ['pointerup','pointercancel'].forEach(evt=>box.addEventListener(evt,()=>{
-      if(start==null) return;
-      const b=box.getBoundingClientRect();
-      const x0=Math.min(start,cur)-b.left, x1=Math.max(start,cur)-b.left;
-      rect.classList.add('hidden'); start=null; cur=null;
-      if(x1-x0<6 || !trendChart.__dates) return;
-      const s=trendChart.scales.x;
-      const i0=Math.max(0,Math.min(trendChart.__dates.length-1,Math.floor(s.getValueForPixel(x0))));
-      const i1=Math.max(0,Math.min(trendChart.__dates.length-1,Math.ceil(s.getValueForPixel(x1))));
-      const d0=trendChart.__dates[Math.min(i0,i1)];
-      const d1=trendChart.__dates[Math.max(i0,i1)];
-      if(!d0 || !d1 || d0===d1) return;
-      F.dateFrom=Math.floor(new Date(d0+'T00:00:00').getTime()/1000);
-      F.dateTo=Math.floor(new Date(d1+'T23:59:59').getTime()/1000);
-      F.time='custom';
-      $('#timeRange').value='custom';
-      $('#customRangeHint').classList.remove('hidden');
-      $('#customRangeHint').textContent=`${d0} ~ ${d1}`;
-      clearDirty(); applyFilters();
-      toast(`已按日期区间筛选：${d0} ~ ${d1}`);
-    }));
   }
 
   // ---- table ----
@@ -4117,6 +5351,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     const totalPages=Math.max(1,Math.ceil(filtered.length/pageSize));
     if(page>totalPages)page=totalPages;
     const start=(page-1)*pageSize; const rows=filtered.slice(start,start+pageSize);
+    $('#resultCount').textContent=`匹配 ${fmtNum(filtered.length)} 条会话`;
     $('#emptyState').classList.toggle('hidden', filtered.length>0);
     $('#emptyState').classList.toggle('flex', filtered.length===0);
     rows.forEach(c=>{
@@ -4125,26 +5360,19 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       tr.dataset.key=key;
       // 修复：行点击不再经 idx 反查（filtered 对象可能无 idx 导致静默失效），
       // 直接闭包传递当前会话对象，点击任意位置（除勾选/编辑/删除/记忆按钮）都打开详情抽屉
-      tr.onclick=e=>{ if(e.target.closest('input,.edit-btn,.del-btn,.mem-btn'))return; openDrawer(c); };
+      tr.onclick=e=>{ if(e.target.closest('input,.edit-btn,.del-btn,.mem-btn,a'))return; openDrawer(c); };
       tr.innerHTML=`
         <td class="px-3 py-2.5"><input type="checkbox" class="row-chk h-3.5 w-3.5 rounded border-border text-primary" data-source="${esc(c.source)}" data-cid="${esc(c.id)}"></td>
         <td class="px-3 py-2.5">${srcTag(c.source)}</td>
         <td class="px-3 py-2.5 max-w-[380px]"><div class="flex items-center"><span class="truncate font-medium text-foreground" title="${esc(c.title)}">${esc(c.title)}</span></div></td>
-        <td class="px-3 py-2.5">${c.model?`<span class="chip" style="background:var(--as-muted);color:var(--as-muted-foreground)">${esc(c.model)}</span>`:'—'}</td>
-        <td class="px-3 py-2.5 max-w-[180px]"><div class="truncate text-muted-foreground" title="${esc(c.cwd||'')}">${esc(c.cwd||'—')}</div></td>
         <td class="px-3 py-2.5 text-right tnum font-medium text-foreground">${fmtNum(c.eventCount)}</td>
-        <td class="px-3 py-2.5">${rolesMini(c.roles)}</td>
-        <td class="px-3 py-2.5 text-muted-foreground whitespace-nowrap">${fmtTime(c.createdAt)}</td>
         <td class="px-3 py-2.5 text-muted-foreground whitespace-nowrap" title="${fmtTime(c.updatedAt)}">${relTime(c.updatedAt)}</td>
         <td class="px-3 py-2.5 text-right whitespace-nowrap">
-          <button class="mem-btn inline-grid h-6 w-6 place-items-center rounded hover:bg-muted" title="查看该会话总结出的记忆（记忆报表）"><i data-lucide="brain" class="h-3.5 w-3.5 text-primary"></i></button>
+          <a class="mem-btn inline-grid h-6 w-6 place-items-center rounded hover:bg-muted" href="${memoriesHref({sessionUid:c.sessionUid, conversationId:c.id, title:c.title||c.id})}" target="_blank" rel="noopener noreferrer" title="在新标签页查看该会话总结出的记忆（记忆报表）"><i data-lucide="brain" class="h-3.5 w-3.5 text-primary"></i></a>
           <button class="edit-btn inline-grid h-6 w-6 place-items-center rounded hover:bg-muted" title="修改标题"><i data-lucide="pencil" class="h-3.5 w-3.5"></i></button>
           <button class="del-btn inline-grid h-6 w-6 place-items-center rounded hover:bg-error-soft text-error" title="删除"><i data-lucide="trash-2" class="h-3.5 w-3.5"></i></button>
         </td>`;
       // 每行按钮在创建时直接闭包绑定当前对象 c——避免任何反查
-      tr.querySelector('.mem-btn').onclick=e=>{e.stopPropagation();
-        gotoMemories({sessionUid:c.sessionUid, conversationId:c.id,
-                      source:c.source, title:c.title||c.id});};
       tr.querySelector('.edit-btn').onclick=e=>{e.stopPropagation();openEdit(c);};
       tr.querySelector('.del-btn').onclick=e=>{e.stopPropagation();openDelete([c]);};
       tr.querySelector('.row-chk').onchange=e=>{ e.target.checked?selectedKeys.add(key):selectedKeys.delete(key); updateBatchBtn(); };
@@ -4163,14 +5391,16 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   }
 
   // ---- drawer（按需分页加载，默认倒序展示）----
-  async function fetchEventsPage(source,id,offset,limit){
-    const r=await fetch(`/api/conversations/${encodeURIComponent(source)}/${encodeURIComponent(id)}/events?offset=${offset}&limit=${limit}`);
+  async function fetchEventsPage(source,id,offset,limit,turn){
+    const r=await fetch(`/api/conversations/${encodeURIComponent(source)}/${encodeURIComponent(id)}/events?offset=${offset}&limit=${limit}`
+      + (turn ? '&turn=' + encodeURIComponent(turn) : ''));
     if(!r.ok) throw new Error('HTTP '+r.status);
     return r.json();
   }
-  async function openDrawer(c){
+  async function openDrawer(c, turnKey){
     if(!c) return;
     curConv=c; curEvts=[]; curTotal=c.eventCount||0; curPage=1; curPages=1; curLim=100;
+    curTurnKey = turnKey || '';
     const col=(SRC_COLOR())[c.source]||'#64748B';
     $('#drawerSrc').style.background=col; $('#drawerSrc').textContent=c.source;
     $('#drawerTitle').textContent=c.title;
@@ -4181,6 +5411,9 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
     $('#drawerPager').classList.add('hidden'); $('#drawerPager').classList.remove('flex');
     $('#drawer').classList.remove('hidden'); $('#drawer').classList.add('flex');
     $('#drawerScrim').classList.remove('hidden');
+    // 抽屉也能变成可分享/可新标签页打开的地址（#/convs?source=…&cid=…&turn=…）
+    $('#drawerToMemBtn').href = memoriesHref({sessionUid:c.sessionUid, conversationId:c.id, title:c.title||c.id});
+    syncHash();
     reicons();
     $('#roleFilterBar').innerHTML='';
     const body=$('#drawerBody');
@@ -4191,9 +5424,16 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
       if(curConv!==c) return;
       curTotal=probe.total;
       curPages=Math.max(1,Math.ceil(curTotal/curLim));
-      const d=await fetchEventsPage(c.source,c.id,(curPages-1)*curLim,curLim);
+      // 深链指定了要定位的轮次：它可能不在默认尾页上 → 先问服务端它的偏移，直接加载那一页
+      let off=(curPages-1)*curLim;
+      if(turnKey){
+        const ti=await fetchEventsPage(c.source,c.id,0,1,turnKey);
+        if(curConv!==c) return;
+        if(ti.turnOffset!=null) off=Math.floor(ti.turnOffset/curLim)*curLim;
+      }
+      const d=await fetchEventsPage(c.source,c.id,off,curLim);
       if(curConv!==c) return;
-      curEvts=d.events; curPage=curPages;
+      curEvts=d.events; curPage=Math.floor(off/curLim)+1;
       $('#drawerEvtCount').textContent=`共 ${fmtNum(curTotal)} 事件`;
     }catch(e){
       body.innerHTML='<div class="py-16 text-center text-sm text-error">加载失败：'+esc(e.message)+'</div>';
@@ -4411,7 +5651,7 @@ code, pre, .mono, .font-mono { font-family: var(--as-font-mono); }
   }
   $('#drawerClose').onclick=closeDrawer;
   $('#drawerScrim').onclick=closeDrawer;
-  function closeDrawer(){ $('#drawer').classList.add('hidden'); $('#drawer').classList.remove('flex'); $('#drawerScrim').classList.add('hidden'); curConv=null; curEvts=[]; }
+  function closeDrawer(){ $('#drawer').classList.add('hidden'); $('#drawer').classList.remove('flex'); $('#drawerScrim').classList.add('hidden'); curConv=null; curEvts=[]; curTurnKey=''; syncHash(); }
 
   // ---- modal ----
   let modalCb=null, modalCancelCb=null;

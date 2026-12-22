@@ -48,13 +48,19 @@
 | 优先级 | 来源 | 细节 |
 |---|---|---|
 | 1（最高） | 环境变量 | 各属性内**每次访问**时读：`data_dir` ← `AGENTMEM_HUB_DATA_DIR`；`db_path` ← `AGENTMEMHUB_DB`；`web_port` ← `AGENTMEMHUB_PORT`；`llm` 三项 ← `AGENTMEMHUB_LLM_ENDPOINT` / `_API_KEY` / `_MODEL` |
-| 2 | `AGENTMEMHUB_CONFIG` 指定的文件 | 非空即用，`~` 展开 |
+| 2 | `AGENTMEMHUB_CONFIG` 指定的文件 | 非空即用，`~` 展开；**优先级高于目录** |
+| 2.5 | `AGENTMEMHUB_CONFIG_DIR` 指定的目录 | 取 `<目录>/agentmemhub.yaml`。⚠️ **显式给了目录就只在这个目录里找** —— 找不到 yaml 就用内置默认，**绝不回落到项目根**（回落等于隔离轨道悄悄读写生产库，而且不报错）。CLI 等价写法：`agentmemhub --config-dir <目录> <子命令>`（父级参数，子命令自动继承） |
 | 3 | `<项目根>/agentmemhub.yaml` | 两者都没命中时的第一候选 |
 | 4 | `<项目根>/database/config.yaml` | 第二个候选 |
 | 5 | `~/.agentmemhub/config.yaml` | 第三个候选 |
 | 6（最低） | 内置默认 | `DEFAULT_*` 常量 + 属性里的字面默认（如 `8086`、`900`） |
 
 只取**第一个存在**的候选文件；相对路径统一按项目根解析，`~` 展开为用户目录，`$VAR` 经 `os.path.expandvars`。
+
+`AGENTMEMHUB_CONFIG_DIR` 的另一半用途是**同一台机器跑第二条轨道**（如 `database_slim` +
+`logs_slim` 的精简演练轨道）：配置文件、库、日志目录三者一起换，互不打扰。
+CLI 的 `--config-dir` 在 `main()` 里被 `resolve()` 成绝对路径后**写回环境变量** ——
+因为 `Config()` 在进程内被多处直接实例化，没有别的传参通道。
 
 ### 3.2 配置继承的四种形态
 
@@ -129,7 +135,12 @@
 | `rag.retrieval.page.*` | 页面层（L2 知识页）准入：`max_in_results` / `literal_seats` / `literal_required_below` / `floor_ratio` / `min_evidence` / `channel_k` / `reserve_seats` | 本项目未配 → 用档位展开值 |
 | `rag.models.<id>` | 模型注册表：`path` / `dim` / `pooling` / `normalize` / `quantized` / `maxTokens` / `language` / `queryPrefix` / `family` / `source` | `bge-base-zh-v1.5`：`dim: 768`、`family: bge` |
 
-**`rag.retrieval` 下有若干键当前没有任何读取点**（`candidate_k` / `threshold_floor` / `max_per_conversation` / `search_max_hits` / `rrf_k`），改了不生效且审计脚本查不出——见 §5.2。
+**`rag.retrieval` 下有五个键不单独从 yaml 读**（`candidate_k` / `threshold_floor` /
+`max_per_conversation` / `search_max_hits` / `rrf_k`）：宽严由 `rag.retrieval.recall_level`
+档位统一控制（`Settings.recall_profile` 只读 `RECALL_LEVELS`；`DEFAULT_RETRIEVAL` 里保留它们
+只是具名默认与兜底）。**要调就调档位**，别把五个单键写进 yaml —— 写了不生效且审计脚本
+查不出（§5.2）。2026-12-17 示例补了 `rag.embed.*` / `rag.write.*`（不带注释、参与审计）
+与注释形态的 `rag.retrieval.page.*`（可选覆盖档位；取消注释才会被 `yaml.safe_load` 看见）。
 
 ### 4.3 `llm`：接入与超参
 
@@ -154,7 +165,7 @@
 
 | 键 | 作用 | 示例 |
 |---|---|---|
-| `wiki.enabled` | 总开关。**当前唯一消费点是 `wiki_triggers._configured()`**（被 `status()` 调用）→ false 时状态报告"目标未就绪"。自动触发链（蒸馏钩子 `on_memories_written()`、MCP 的 `_wiki_trigger_probe()`）与 `run_manual(force=True)` **都不经过 `_configured()`**：它们走 `_targets()`（要求 `out_l1` / `out_l2` 都配）+ `evaluate()`（读的是 `wiki.update.enabled`）。故按当前代码，置 false **不会**拦住自动触发器，与 `agentmemhub.yaml.example` 的说明不一致——见 §5.3 | `enabled: true` |
+| `wiki.enabled` | 总开关。**已是真闸**（2026-10-07 修复）：`wiki_triggers._run_locked()` 在开头读它，false 时直接返回 skipped、不跑更新（`--force` 可绕过）。此前它只被 `_configured()`（`status()` 用）读，自动触发链确实拦不住 —— 那段结论已过期 | `enabled: true` |
 | `wiki.out_l1` / `out_l2` | 两级产物目录的正式配置位（触发器 / 对齐审计 / 增量更新 / Obsidian vault 名的默认来源）；不配则这些功能需显式传目录 | `out_l1: exports/wiki_work/out_l1_mimo` |
 | `wiki.llm` | 第一级 LLM 就地覆盖（留空字段继承顶层 `llm`） | `{timeout: 900}` |
 | `wiki.single_shot_max` | 记忆数 ≤ 此值时单次编译（省一次分组调用） | `12` |
@@ -222,7 +233,7 @@
 
 | 边界 | 说明 |
 |---|---|
-| **同名字段但 yaml 配了不生效** | 脚本只问"这个键名在代码里出现过吗"，不问"出现的那个字段被谁消费"。典型：`rag.retrieval.candidate_k` —— `agentmemhub/rag/config.py` 的 `DEFAULT_RETRIEVAL` 里有 `candidate_k`（等于"有读取点"），但 `hybrid_search` 实际取的是 `settings.recall_profile["candidate_k"]`（档位表 `RECALL_LEVELS`），`settings.retrieval["candidate_k"]` 从未被读。**同类已核实的还有 `rag.retrieval.threshold_floor`（被档位遮蔽）、`max_per_conversation`（只有函数参数默认值 2）、`search_max_hits` / `rrf_k`（无任何消费点）**——改这五个键都不生效，且审计脚本一律报 OK，必须人工复核 |
+| **同名字段但 yaml 配了不生效** | 脚本只问"这个键名在代码里出现过吗"，不问"出现的那个字段被谁消费"。典型：`rag.retrieval.candidate_k` —— `agentmemhub/rag/config.py` 的 `DEFAULT_RETRIEVAL` 里有 `candidate_k`（等于"有读取点"），但 `hybrid_search` 实际取的是 `settings.recall_profile["candidate_k"]`（档位表 `RECALL_LEVELS`），`settings.retrieval["candidate_k"]` 从未被读。**这是设计：五个单键（`candidate_k` / `threshold_floor` / `max_per_conversation` / `search_max_hits` / `rrf_k`）由 `recall_level` 档位统一控制**（`recall_profile` 的 docstring 已写明）—— 改这五个键都不生效，且审计脚本一律报 OK，必须人工复核 |
 | `DEFAULT_*` 定义块的剔除**只覆盖 `agentmemhub/config.py`** | `collect_sources()` 仅对 `agentmemhub/config.py` 调 `strip_default_blocks()`；`agentmemhub/rag/config.py` 的 `DEFAULT_RETRIEVAL` / `DEFAULT_EMBED` / `DEFAULT_WRITE` / `DEFAULT_PAGE_POLICY` **未剔除** → 块内键名天然构成"读取点"，这就是上一行漏检的机制 |
 | 短键名假阳性 | `enabled` / `workers` / `llm` 这类键名可能命中无关上下文（任何模块的 `"enabled"` 字面量都算命中），故输出一律称「疑似」，由人复核 |
 | 键名匹配只看**最后一段** | `a.b.workers` 与 `x.y.workers` 只要代码里出现过 `"workers"` 都算命中，无法区分段 |
@@ -237,7 +248,7 @@
 | `wiki.single_shot_max` | 配了不生效 | `scripts/wiki_compile.py` 用硬编码常量，且值恰好等于配置值 | 2026-09-21 收口到 `_limits()` |
 | `wiki.workers` | 配了不生效 | `compile_all` 的 `workers=4` 默认值 + `wiki.py` 的 `workers or 4` 两处硬编码 | 2026-09-22 配置审计补上，`_limits()` 第 4 位 |
 | `wiki.l2.workers` / `min_pages` / `domain_max` | 配了不生效 | `scripts/wiki_aggregate.py` 只认 argparse，默认值恰好等于配置值 | 已收口：命令行显式传值 > 配置 > 脚本常量 |
-| `wiki.enabled` | **曾是假开关**：没有任何消费点，置 false 照样触发 | 只定义未接线 | 2026-09-22 接入 `wiki_triggers._configured()`。**实测复核（2026-09-27）：消费点仍只有 `status()`**，自动触发链不经过它（`agentmemhub/**/*.py` 与 `scripts/**/*.py` 全量 grep `get("enabled"` 只有 7 处，wiki 层的唯一一处就在 `_configured()` 内）→ 「置 false 后触发器不再跑」这句目前只对状态报告成立。**待核实**：是设计上就该由 `wiki.update.enabled` 管自动触发、`wiki.enabled` 只管可用性，还是漏接线；在结论出来前，要停自动触发请关 `wiki.update.enabled` |
+| `wiki.enabled` | **曾是假开关**：只被 `_configured()`（status 用）读，置 false 照样触发 | 只定义未接线 | 2026-09-22 接入 `_configured()`；**2026-10-07 补上真正的拦截点** —— `wiki_triggers._run_locked()` 开头读它，false 时直接返回 skipped。2026-12-08 复核确认（`wiki_triggers.py` 的 `if not force and not _hub_config.config().wiki.get("enabled", True)`）|
 | `feed.convert.llm` / `feed.convert.ocr` / `feed.fetch.renderer` / `feed.depth_default` | **四个从未有过消费点的假开关**（能力还没做、开关先写好了）；更坏的是**报错文案也在指引它们**（`feed/converters/url.py` 曾让用户"置 `feed.fetch.renderer=playwright`"） | **审计根本没看见它们**：`agentmemhub.yaml.example` 当时**没有 `feed` 段**，而不在这两个文件里的键不在审计范围（见 §5.2 末行）—— 所以一路报"0 僵尸键" | 2026-10-15 **删除**，并把真正有消费点的 5 个键（`db` / `store_dir` / `kb_dir` / `fetch.timeout` / `accept.exts`）补进 example；报错文案同步改掉 |
 | `llm.thinking` / `llm.reasoning_effort` | 写进 yaml 读不到 | `llm` 段是**白名单过滤**，漏加进 `_LLM_SCALAR_KEYS` | 已加入白名单；注释里写明"新增 provider 开关务必同步" |
 
@@ -245,11 +256,11 @@
 
 ### 5.4 「配了不生效」排查步骤
 
-1. **确认读的是哪个文件**：`AGENTMEMHUB_CONFIG` 是否指向别处；候选顺序 `agentmemhub.yaml` → `database/config.yaml` → `~/.agentmemhub/config.yaml`。`repr(Config())` 会打 `Config(file=...)`。
+1. **确认读的是哪个文件**：`AGENTMEMHUB_CONFIG` 是否指向别处、`AGENTMEMHUB_CONFIG_DIR` 是否指了另一个目录；候选顺序 `agentmemhub.yaml` → `database/config.yaml` → `~/.agentmemhub/config.yaml`。`repr(Config())` 会打 `Config(file=...)`。
 2. **确认这个键有没有被上层覆盖**：`logs.files.<名>` 覆盖 `logs.rotate`；`rag.retrieval.callers.<名>` 覆盖 `recall_level`；`rag.retrieval.page.*` 覆盖档位；状态文件 `overrides` 覆盖 `wiki.update.*`；`llm` 的就地覆盖见 §3.2 形态③。
 3. **确认键真的被读**：跑 `check_config_keys.py`；若报 OK 仍不生效，回到 §5.2 逐条怀疑（同名不同段、被档位遮蔽、白名单外）。
 4. **确认进程重启了**：yaml 只读一次；常驻进程（MCP / 面板 / daemon）改完必须重启。
-5. **确认前置条件**：`wiki.*` 产线功能要求 `out_l1` / `out_l2` 都配（否则触发器的 `_targets()` 抛「未配置产出目录」）；`llm.*` 要求 `endpoint` / `api_key` / `model` 三项齐全功能才可用。**想停自动触发要关 `wiki.update.enabled`，不是 `wiki.enabled`**（见 §5.3）。
+5. **确认前置条件**：`wiki.*` 产线功能要求 `out_l1` / `out_l2` 都配（否则触发器的 `_targets()` 抛「未配置产出目录」）；`llm.*` 要求 `endpoint` / `api_key` / `model` 三项齐全功能才可用。**想停自动触发两条路都行**：`wiki.enabled`（总开关，`--force` 可绕过）或 `wiki.update.enabled`（只管自动触发）。见 §5.3。
 6. **确认模型侧就绪**：换了 `rag.active` 但没有向量（`rag.write.order` 没写它、也没 `reembed`）→ 检索拿不到该模型的结果。
 
 ## 6. 测试在哪
@@ -307,7 +318,7 @@
 
 落地时本文档需要补齐：override 的加载顺序图、白名单全表、`config get/set` 用法与错误语义。
 
-## 8. 面板配置体验页（只读）
+## 8. 面板配置体验页（可编辑，2026-12-13 起）
 
 ### 8.1 它解决什么
 
@@ -337,18 +348,32 @@
 | `changed` | 两边都有但值不同 | **多数是本机定制**（端口、路径、密钥、模型名），属正常差异，不要理解成"要照抄 example" |
 
 比较前用 `_norm_value()` 归一引号与 `~`/`null` —— 否则 `port: "8080"` 与 `port: 8080`
-会被报成"值不同"，一堆引号噪音把真问题淹掉。面板侧再对值统一脱敏（键名含
-`api_key`/`token`/`secret`/`password` 时显示 `***`），因为 `changed.local_raw` / `obsolete[].value_raw`
+会被报成"值不同"，一堆引号噪音把真问题淹掉。面板侧再对值统一脱敏（按词边界匹配
+`api_key`/`token`/`secret`/`password` 等，`maxTokens` 这类计数键不误伤；显示 `***`），因为 `changed.local_raw` / `obsolete[].value_raw`
 里就是本地真实密钥。
 
 体检针对的是另一件事：**人**手工更新配置时容易漏键，而漏掉的键**不会报错**（安静地
 取默认值，行为却变了）。它把"逐段手工对照"降级成"按清单确认"，与"拆不拆目录"无关 ——
 拆目录同样不会替人合并 example 的新键，那是两回事。
 
-**只读是刻意的**：`PUT /api/config` 至今**不存在**，`config_doc` 也不提供写回。
-现在没有任何代码路径会把配置写回 `agentmemhub.yaml`（唯一的历史写入点是引擎侧
-`config.yaml`，已随 v2.8 移除 MemOS 一并删除），所以**注释不可能被程序冲掉**。
-面板加写入口前，必须先解决"写回不丢注释"，做法见 §8.3。
+**原先只读，现在可编辑（2026-12-13）**：`PUT /api/config` 已落地，写回走
+`config_doc.set_value()` 的**文本级定点替换** —— 只换该行"值那一段"，
+注释、键顺序、缩进一个字节不动。当初判定"只读"的理由是"写回必然丢注释"，
+**错在把 `yaml.safe_dump` 的整篇重排当成了"写"这个动作本身**：丢注释的是
+dump，不是写。见 §8.3 与 [`docs/config-editable.md`](../config-editable.md)。
+
+**每次写回都留痕（2026-12-14）**：`config_write.write_key()` / `add_model()` 的四种结局
+（成功 / 值没变 / 被拒 / 写盘失败）都会经 `logs.audit_config()` 落进 `logs/web.log`
+（CLI 路径进 `logs/cli.log`），事件名是 `config_change` 家族 —— 这个名字早在
+[`docs/logging.md`](../logging.md) §8 的计划表里，A2 验收第 ⑤ 问「配置被谁改成了什么」
+此前一直悬空（面板改配置零痕迹，只剩会被下次写回覆盖的 `.bak`）。密钥类键的旧值在审计里
+打码成 `***`；面板确认框显示的是**实际**备份名（设了 `AGENTMEMHUB_CONFIG` 时
+`.bak` 跟着那份 yaml 走）。字段表见 [`docs/logging.md`](../logging.md) §5.8。
+
+**没有登记的键仍然只读**：`agentmemhub/config.py` 的 `_CONFIG_META` 是一张
+**白名单**，未登记的键 `config_meta()` 返回 `readonly=True`。这不是保守，
+是因为 200 多个叶子键里绝大多数从没被任何人从面板改过，配错的表现往往是
+"不报错、只是不生效"（§5.3 的假开关教训）。
 
 ### 8.2 为什么不把全局 yaml 拆成 `config/` 多文件
 
@@ -357,7 +382,7 @@
 | 维度 | 现状 |
 |---|---|
 | 体量 | 280 行，82 个叶子键 + 22 个分组；单文件仍在"一次搜索就能定位"的范围 |
-| 注释丢失的真实风险 | **零**——没有程序会写它；只有人手工编辑，人不会删注释 |
+| 注释丢失的真实风险 | 原判"零——没有程序会写它"；**2026-12-13 后有程序会写了**，但写回只动值段（§8.3），风险仍在零附近 |
 | 拆分能带来什么 | 「按模块看」+「注释贴着模块」；而面板 §8.1 已提供**按模块分组的只读视图**，同一目的、无需动磁盘布局 |
 | 拆分要改什么 | `Config.__init__` 从单文件变多文件合并（`_deep_merge` 已有，可复用）；还要动 `AGENTMEMHUB_CONFIG` / `--config` 的**指向语义**（现在指"一个文件"，拆后指"一个目录"）、`config_doc` 的行号与文件归属、测试 fixture 路径、README/AGENTS/部署文档里的全部路径引用 |
 | 拆分工作量 | 约 0.5–1 天（含回归与文档），期间**所有读配置的路径都处于风险中**——收益却只是文档体验 |
@@ -365,6 +390,35 @@
 真要做"面板能改配置"，正确做法不是拆目录，而是**文本级定点替换**：
 按 `config_doc` 给的 `line` 定位到那一行，只改 `value` 部分，注释与其余格式原样保留。
 这条路不新增依赖（不需要 `ruamel.yaml`）、不碰加载语义、也不影响任何现有功能。
-它是 §7 那张表里"文件级覆盖层"的另一条实现路径，**尚未实现**；落地前 `PUT /api/config`
-保持不存在，面板配置页保持只读。
+它是 §7 那张表里"文件级覆盖层"的另一条实现路径。**2026-12-13 已按此实现**，见 §8.3。
 
+### 8.3 写回是怎么做的（2026-12-13 落地）
+
+三步，每一步都在挡一种具体的错法：
+
+| 步骤 | 挡什么 |
+|---|---|
+| `config._CONFIG_META` 白名单 | 拼错键名（`llm.modle`）静默不生效；从面板改 `data_dir` 换掉整套数据 |
+| `config_write.validate_raw()` | 类型错（`"abc"` 当端口）、越界、enum 外值；**换行注入** —— 一个 `\n` 就能往 yaml 里插任意新键 |
+| 落盘前 `_self_check()` | 替换点算错。此时文件**语法合法**，只是那个键没变或变成了别的值 —— 纯语法检查查不出来，必须 `safe_load` 后**把该键读回来比对**，再查行数不变 |
+
+通过后：`.bak`（按字节复制，保住 CRLF）→ 临时文件 → `os.replace` → `config.reset()`。
+任一校验失败**不落盘**，原文件一个字节不动。
+
+**两个细节值得记住**
+
+1. **按字节读写**：`Path.read_text()` 走 universal newlines，会把用户手写的 CRLF
+   **静默**转成 LF，写回时整篇换行风格变了 —— yaml 语义没变，但 `git diff` 全红。
+   配置文件是用户手写的，换行风格属于"用户的字节"。
+2. **`GET` 与 `PUT` 必须读同一个文件**：`GET /api/config` 原先硬编码读
+   `PROJECT_ROOT/agentmemhub.yaml`，而 `PUT` 写的是 `Config._file_path` ——
+   设了 `AGENTMEMHUB_CONFIG` 时面板会**显示 A、写 B**（界面看着没变，磁盘上已经变了）。
+   现在两者都走 `config_doc.default_config_path()`，`tests/test_web_config.py` 守着。
+
+**仍然存在的局限（写清楚，免得当成 bug 追）**
+
+- **不是全进程热生效**：面板自己 `reset()` 后立刻读到新值，但 MCP 服务端（常驻）、
+  wiki 批次、离线批处理进程要重启。`PUT` 响应固定带 `restart_required`，前端必须提示。
+- 只支持**标量**（str/int/float/bool）。列表、字典、null 一律只读 ——
+  在单行里改多行结构必然要重排版面，那是 `safe_dump` 的活，会碰注释。
+- 被环境变量覆盖的键可以改文件，但**改了不生效**；响应里 `config_env` 会列出来。

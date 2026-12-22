@@ -43,7 +43,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from agentmemhub import engine_api
+from agentmemhub import __version__ as _PKG_VERSION, engine_api
 
 # ---- Streamable HTTP 软依赖 ----------------------------------------------
 # fastapi 仅 --http 模式需要；stdio 模式不强制安装。顶部 import 是为了让
@@ -56,7 +56,7 @@ try:
 except ImportError:
     _HAS_FASTAPI = False
 
-SERVER_INFO = {"name": "agentmemhub-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "agentmemhub-mcp", "version": _PKG_VERSION}
 
 #: 引擎记忆空间的 agent 标识（与 web 网关 /api/engine/* 口径一致）
 _AGENT = "hermes"
@@ -71,8 +71,21 @@ def _auth_hint() -> str:
     return "记忆索引无鉴权面；若持续失败请检查索引库权限"
 
 
+#: `_ToolError.code` 的稳定取值：程序化调用方按它分类，不按展示文案子串猜。
+ERR_DUPLICATE_CONTENT = "duplicate_content"
+ERR_MEMORY_WRITE_NOT_EFFECTIVE = "memory_write_not_effective"
+
+
 class _ToolError(Exception):
-    """工具级错误（以 isError 结果返回给模型，而不是协议错误）。"""
+    """工具级错误（以 isError 结果返回给模型，而不是协议错误）。
+
+    `code` 只给内部程序化调用方分类（如面板映射 HTTP 状态码）；为空表示
+    未分类。展示文案允许调整，调用方不得靠 `imported=0` 之类子串判断类别。
+    """
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
@@ -82,8 +95,16 @@ def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
         return default
 
 
-def _trace_id(content: str, ts: int) -> str:
-    digest = hashlib.sha256(f"mcp|{ts}|{content}".encode("utf-8")).hexdigest()
+def _trace_id(content: str) -> str:
+    """内容锚：**同内容 ⇒ 同 id**（幂等的前提）。
+
+    ⚠️ 曾经把毫秒时间戳拼进哈希（`mcp|{ts}|{content}`）—— 那样每次调用都产生
+    新 id，`save_memory_trace` 按 `legacy_id` 的幂等检查**永远不命中**，同一内容
+    写两次就插两行 `units`（`src_id` 相同、`legacy_id` 不同）。后果：记忆报表
+    显示两条、归档只锁到其中一行（另一行仍被召回）。2026-12-08 审计发现。
+    `ts` 仍作为 `units.time` 使用（时间语义另有其列，不该混进幂等键）。
+    """
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return "mcp_" + digest[:16]
 
 
@@ -101,7 +122,7 @@ def _search(args: dict) -> str:
     if org not in ("", "native", "external"):
         raise _ToolError("origin 必须是 native | external（留空=全部）")
     try:
-        body = {"agent": _AGENT, "query": q}
+        body = {"agent": _AGENT, "query": q, "topK": top}
         if org:
             body["origin"] = org
         # 标注调用方 → 决定用哪一档召回严格度（对应 `rag.retrieval.callers.mcp`）。
@@ -212,6 +233,9 @@ def _save(args: dict) -> str:
     content = str(args.get("content", "")).strip()
     if not content:
         raise _ToolError("memory_save 需要 content 参数")
+    # 网页面板的「MCP 写入」与 memory_save 走同一段逻辑，只区分入口：
+    # 模型名/审计 actor 不同（内部开关，不属于 MCP 工具 schema）。
+    web = bool(args.get("_web"))
     # 初始价值：Agent 用当前推理顺手给一个档位（可选），省掉为写入再外挂评分模型。
     # 用枚举而非连续分值——项目实证：Agent/LLM 对枚举的遵循率明显高于数字刻度。
     # 不传 = normal（= BASE_VALUE_AGENT_WRITE），与历史行为完全一致。
@@ -227,8 +251,69 @@ def _save(args: dict) -> str:
     raw_tags = args.get("tags")
     tags = ([str(t).strip() for t in raw_tags if str(t).strip()]
             if isinstance(raw_tags, (list, tuple)) else [])
+    # 来源会话（溯源标签，**不参与分组**）：调用方显式传优先 → 推断兜底 → 留空。
+    # 为什么三级：MCP server 是宿主级单例，DSH 的 tools/call 不带会话上下文，
+    # 所以"谁在调我"它自己不知道；让 Agent 每次额外调 shell 去查要 ~3.3 秒，
+    # 不值得。于是接受"拿得到就记、拿不到就空"，靠 Session 推断覆盖大多数场景。
+    from agentmemhub import session_origin
+    source_session = session_origin.normalize_source_session(
+        args.get("source_session_id"))
+    session_origin_kind = "param" if source_session else ""
+    if not source_session:
+        source_session = session_origin.infer_active_session()
+        session_origin_kind = "inferred" if source_session else "none"
+    # 项目桶（= wiki L1 的编译单位）：显式传入 > 活动推断 > 工作区 > 留空。
+    # 与上面的来源会话是**两件事**：会话是溯源标签，项目是分组维度。
+    #
+    # 为什么中间加一层「活动推断」：DSH 会话 header 只记工作区根
+    # （`D:\work`），而用户实际在子项目里干活
+    # （`…\work\AgentMemHub`）。Agent 忘了传时，若只回退工作区，
+    # 新记忆会和工作区桶里，与历史上按项目迁过去的那批**分裂**。
+    # 活动推断是纯代码统计（解压会话日志数路径频次，实测 0.23s，有 60s 缓存），
+    # **不调 LLM**——确定性任务用代码更准、更快、不花钱。
+    source_project = session_origin.normalize_project(
+        args.get("source_project"))
+    project_origin_kind = "param" if source_project else ""
+    if not source_project:
+        sid_raw = (source_session.split(":", 1)[-1]
+                   if source_session else "")
+        if sid_raw:
+            source_project = session_origin.infer_project_from_activity(
+                session_id=sid_raw)
+            if source_project:
+                project_origin_kind = "activity"
+    if not source_project:
+        source_project = session_origin.infer_active_project()
+        project_origin_kind = "workspace" if source_project else "none"
+    # 可选主题标签：落蒸馏表 `topic` 列（面板分组与 wiki 正文前缀都用它）。
+    # 截到 32 字是**宽进**——LLM 提炼那条路限 12 字，但 Agent 直写的内容常带
+    # 项目名前缀，硬卡 12 会把「AgentMemHub 项目分桶」截成半句。
+    topic = str(args.get("topic") or "").strip()[:32] or None
+    # 可选「取代」：Agent 刚写下新结论、明确知道旧那条过时 → 写完顺手归档旧方。
+    # 与 `conflicts.scan()` 的区别（系统猜 vs Agent 明说）见 declare_supersede。
+    supersedes_raw = args.get("supersedes")
+    supersedes: int | None = None
+    if supersedes_raw not in (None, "", 0):
+        try:
+            supersedes = int(supersedes_raw)
+        except (TypeError, ValueError):
+            raise _ToolError("supersedes 必须是被取代记忆的数字 id")
+        if supersedes <= 0:
+            raise _ToolError("supersedes 必须是被取代记忆的数字 id")
+    # **先验证、再写任何表**。旧顺序先写 units、后写账本，账本里的非法
+    # type/TTL 被外层吞掉，调用方仍收到“写入成功”；TTL 也就永久失效了。
+    from agentmemhub import distill as _distill
+    conf_map = {"high": "high", "normal": "medium", "low": "low"}
+    mem_type = str(args.get("type") or "fact").strip().lower() or "fact"
+    ttl_days = args.get("ttl_days") or 0
+    try:
+        content, ttl_days = _distill.prepare_direct_memory(
+            content, type_=mem_type, confidence=conf_map.get(importance, "medium"),
+            ttl_days=ttl_days)
+    except ValueError as e:
+        raise _ToolError(f"记忆参数非法，未写入：{e}") from None
     ts = int(time.time() * 1000)
-    tid = _trace_id(content, ts)
+    tid = _trace_id(content)
     # 直写索引库（进程内直调，无 bundle / HTTP 导入语义）。
     # 幂等靠 tid 落 legacy_id；多模型向量、tags、origin、初始分由 bridge 一次写完，
     # 因此不需要再补一次 embeddings/rebuild（旧路径靠它补向量）。
@@ -240,26 +325,31 @@ def _save(args: dict) -> str:
         raise _ToolError(f"记忆写入失败：{e}")
     imported = int(resp.get("imported", 0) or 0)
     skipped = int(resp.get("skipped", 0) or 0)
-    if imported == 0:
+    if imported == 0 and resp.get("reason") != "duplicate_content":
         try:
             from agentmemhub import logs
             logs.record(f"memory_save 写入未生效 id={tid} imported=0 skipped={skipped}",
-                        level="error", actor="mcp", dest="cli")
+                        level="error", actor=("panel" if web else "mcp"), dest="cli")
         except Exception:
             pass
-        raise _ToolError(f"记忆写入未生效（imported=0, skipped={skipped}），请稍后重试")
+        raise _ToolError(
+            f"记忆写入未生效（imported=0, skipped={skipped}），请稍后重试",
+            code=ERR_MEMORY_WRITE_NOT_EFFECTIVE)
     # 同步一条蒸馏表记录：MCP 直写的记忆此前不进 distilled_memories —— 记忆
     # 报表看不见、wiki 编译输入（status IN new/similar）完全不可见。落表后
     # 报表与 wiki 才能覆盖 Agent 主动写入的记忆（投影由下次蒸馏统一补齐）。
     # 全程旁路：失败只记日志，不影响 memory_save 的返回。
+    superseded_note = ""
+    failure = ""
+    saved = ""
+    idx = None
     try:
-        from agentmemhub import distill as _distill
-        from agentmemhub.rag.config import load_settings
         from agentmemhub.rag.ingest import open_index
-        conf_map = {"high": "high", "normal": "medium", "low": "low"}
-        # 可选 type：Agent 写记忆时通常知道类型（decision/lesson/...），默认 fact。
-        mem_type = str(args.get("type") or "fact").strip().lower() or "fact"
-        idx = open_index(load_settings().index_db)
+        # 索引路径必须跟随 config.data_dir（rag_bridge.settings() 派生）：
+        # 裸 load_settings() 永远指向默认 database/，设了 AGENTMEMHUB_CONFIG 指向
+        # 另一套数据目录（如 slim 并存库）时会让 units 写 A 库、蒸馏账本写 B 库。
+        _rs = rag_bridge.settings()
+        idx = open_index(_rs.index_db)
         try:
             saved = _distill.save_direct_memory(
                 idx, content=content, type_=mem_type,
@@ -268,26 +358,47 @@ def _save(args: dict) -> str:
                 #（substr 去掉 units.src_id 的 'mcp_' 前缀），这里必须对齐，
                 # 否则 slice_key 变 'mcp:mcp_<hash>'，去重匹配不上 → 面板重复
                 slice_key=f"mcp:{tid.removeprefix('mcp_')}",
-                model="memory_save(mcp)",
+                topic=topic,
+                model=("memory_save(web)" if web else "memory_save(mcp)"),
+                # 真实来源会话（`dsh:<会话 ID>`）；空串合法 —— 拿不到就留空，
+                # 绝不猜一个错的（标错比标空更坏：溯源会指向无关会话）。
+                source_session_id=source_session,
+                # 项目桶：决定 cid。同项目记忆进同一桶，L1 才能合并同类项。
+                source_project=source_project,
+                # 显式过期：到期退出召回与 wiki，行不删（见 memory-lifecycle §15）。
+                ttl_days=ttl_days,
                 # 记忆操作事实流（logs/memory.log）的**协议层补充**：这些字段
                 # 只有 Agent 侧拿得到（importance/tags/trace_id 都是入参），
                 # 数据层记的是"落了哪条、内容是什么"。
-                audit_extra={"path": "mcp", "trace_id": tid,
+                audit_extra={"path": ("http" if web else "mcp"), "trace_id": tid,
                              "importance": importance, "value": value,
-                             "tags": tags, "actor": _AGENT})
+                             "tags": tags, "actor": ("panel" if web else _AGENT),
+                             # 显式过期（天）。0/缺省表示永久 —— 记原始入参而不是
+                             # 算好的绝对时刻，日志里"我当初说的是 7 天"比
+                             # "到期于某个 epoch"更好读。
+                             "ttl_days": ttl_days,
+                             # param | inferred | none —— memory.log 靠它统计
+                             # 填充率与推断占比（不需要另开日志）
+                             "source_session_origin": session_origin_kind,
+                             "source_project_origin": project_origin_kind})
             # 落表即补齐检索面：来源初始分 + 增量投影（含跨会话去重判定），
             # 评分/加权/召回立即可用，不等下次蒸馏（阈值与蒸馏配置同源）。
             # Agent 直写的初始分再按 importance 档位精调（0.8/0.6/0.4）——
             # 投影默认只给来源语义分，importance 是 Agent 对重要性的明确判断
-            if saved in ("inserted", "revived"):
+            # duplicate 也补齐投影：历史半成功状态（账本在、投影被清）应能
+            # 通过重复提交自愈，而不是永远 imported=0。
+            if saved in ("inserted", "revived", "duplicate"):
                 from agentmemhub.rag.memstore import AGENT_IMPORTANCE_VALUES
-                _distill.backfill_base_values(idx)
+                try:
+                    _distill.backfill_base_values(idx)
+                except Exception as e:          # noqa: BLE001 —— 派生价值回填是旁路
+                    _note_bypass_failure(tid, e, "基础价值回填")
                 pending = _distill._pending_projection(idx)
                 if pending:
-                    dedup = ((load_settings().distill or {}).get("dedup")
-                             or {}) if hasattr(load_settings(), "distill") else {}
+                    dedup = ((_rs.distill or {}).get("dedup")
+                             or {}) if hasattr(_rs, "distill") else {}
                     _distill.project_memories(
-                        idx, load_settings(), pending,
+                        idx, _rs, pending,
                         duplicate_threshold=float(
                             dedup.get("cosine_duplicate") or 0.92),
                         similar_threshold=float(
@@ -303,16 +414,60 @@ def _save(args: dict) -> str:
                 # 少了这一行，importance 档位（0.8/0.6/0.4）永远落不了库 ——
                 # 实测 225 条记忆的 value 全是 0.6，"重要"标记从未生效。
                 idx.commit()
-        finally:
-            idx.close()
+        except Exception as e:                  # noqa: BLE001
+            failure = str(e)
+            _note_bypass_failure(tid, e, "蒸馏表同步")
+        if not failure:
+            # TTL 收割是写入成功后的旁路清理；它失败不能反过来把已经落账的
+            # 记忆说成“没写进去”（否则 Agent 会重写，制造重复）。但必须留痕。
+            try:
+                _distill.expire_units(idx)
+            except Exception as e:              # noqa: BLE001
+                _note_bypass_failure(tid, e, "到期投影清理")
+        # 声明式取代：新记忆已落地，再去归档它**明确取代**的那条旧记忆。
+        # 放在 `saved` 判断之外——即便这次被判重复，Agent 说"旧的过时了"
+        # 仍然成立，旧方依旧该退场；此时执行结果会随下面的重复错误一并返回，
+        # 不能让调用方只看到"没写入"而不知道旧方已经归档。
+        # 也放在上面那个 `except` 之外：蒸馏同步炸了不能连取代一起跳过，
+        # 否则 Agent 只看到「记忆已写入」，会以为取代也成功了。
+        if not failure and supersedes is not None:
+            superseded_note = _apply_supersede(idx, tid, supersedes, topic)
     except Exception as e:                      # noqa: BLE001
-        saved = f"error: {e}"
-        try:
-            from agentmemhub import logs
-            logs.record(f"memory_save 蒸馏表同步失败 id={tid}: {e}",
-                        level="error", actor="mcp", dest="cli")
-        except Exception:
-            pass
+        failure = str(e)
+        _note_bypass_failure(tid, e, "旁路")
+    finally:
+        if idx is not None:
+            idx.close()
+    if failure:
+        # 账本/投影失败绝不再伪装 imported=1 成功；也不启动 wiki 触发，
+        # 不执行“取代”，否则调用方会把半成功误当成完整完成。
+        if imported == 1:
+            # 本次新建的召回投影若账本没能落地，补偿删掉它；否则调用方按
+            # 失败重试时会先撞 imported=0，永远到不了账本修复路径。
+            try:
+                from agentmemhub import distill as _d
+                from agentmemhub.rag.ingest import open_index
+                from agentmemhub.rag.memstore import content_anchor
+                _c = open_index(rag_bridge.settings().index_db)
+                try:
+                    _d.drop_unit_by_src_id(_c, content_anchor(content))
+                    _c.commit()
+                finally:
+                    _c.close()
+            except Exception as _ce:
+                _note_bypass_failure(tid, _ce, "失败补偿")
+        raise _ToolError(f"记忆写入未完成（不会按成功处理）：{failure}")
+    # 只有本次真的新增/复活了账本行，才把召回面的 repeated-content 命中
+    # 视为“请求完成”；两边都已存在时必须保留 imported=0，让 Agent 和面板
+    # 能区分新写入与幂等重复（面板据此返回 409）。
+    if saved in ("inserted", "revived"):
+        imported = 1
+    if imported == 0:
+        # 重复写入仍按既有语义返回 imported=0 错误；但若上面的声明式取代已经
+        # 执行，必须把结果附在错误里（可能已归档、待人工处理或未生效）。
+        raise _ToolError(
+            "记忆已存在，未重复写入（imported=0, skipped=1）" + superseded_note,
+            code=ERR_DUPLICATE_CONTENT)
     # wiki 增量更新触发检测：挂在 MCP 写入时（用户定下的模型——每次写入
     # 过一遍检测，满足规则才触发，无后台定时任务）。异步 daemon 线程，
     # 不阻塞 MCP 响应；update 单飞行锁 + manifest 基线天然防重复。
@@ -322,7 +477,70 @@ def _save(args: dict) -> str:
     except Exception:
         pass
     return (f"记忆已写入（id={tid}，imported={imported}）\n"
-            f"内容：{content[:120]}" + ("…" if len(content) > 120 else ""))
+            f"内容：{content[:120]}" + ("…" if len(content) > 120 else "")
+            + superseded_note)
+
+
+def _note_bypass_failure(tid: str, err: Exception, where: str) -> None:
+    """账本/投影旁路失败留痕；调用方随后必须返回明确失败，不得装作成功。"""
+    try:
+        from agentmemhub import logs
+        logs.record(f"memory_save {where}失败 id={tid}: {err}",
+                    level="error", actor="mcp", dest="cli")
+    except Exception:
+        pass
+
+
+def _apply_supersede(idx: Any, tid: str, mem_id: int,
+                     topic: Any = None) -> str:
+    """把「新记忆 `tid` 取代 `mem_id`」落成 `superseded` 冲突并归档旧方。
+
+    只返回一句给 Agent 的说明，**绝不抛异常**：取代是写入的附加动作，
+    不能因为它把一条**已经落库**的记忆报成整体失败（Agent 会误以为没写进去
+    而重写一遍，反而制造重复）。
+
+    各类"没做成 / 无需再做"要区分清楚，否则 Agent 无法判断该不该补救：
+      · 新记忆没有召回投影 → 索引库这一侧有问题，明说；
+      · 找不到 `mem_id`      → id 传错了（多半是编的），明说；
+      · 旧方已被手动加权     → 用户意志优先，交人工（`conflicts.resolve`
+        的保护自动生效，这里只是把它的结论翻译成人话）；
+      · 之前已经处置过       → 按冲突状态说明是已归档、保留双方还是误报，
+        不能把“早已归档”误报成还在等人工处理。
+    """
+    from agentmemhub import conflicts
+
+    reason = (f"memory_save 声明取代（{topic}）" if topic
+              else "memory_save 声明取代")
+    try:
+        row = idx.execute("SELECT id FROM units WHERE src_id=? ORDER BY id",
+                          (tid,)).fetchone()
+        if row is None:
+            return f"\n取代未生效：新记忆没有对应的召回投影（{tid}）"
+        old_unit = conflicts.memory_unit_id(idx, mem_id)
+        if old_unit is None:
+            return f"\n取代未生效：找不到记忆 #{mem_id}（或其召回投影），请核对 id"
+        out = conflicts.declare_supersede(
+            idx, unit_new=int(row[0]), unit_old=old_unit, reason=reason)
+    except Exception as e:                          # noqa: BLE001
+        # 这里也可能发生在“重复提交 + supersedes”的错误返回里：此时本次并未
+        # 新写入，但新记忆本身已存在。只说"不影响新记忆本身"，两种语境都成立。
+        return f"\n取代处理失败：{e}（不影响新记忆本身）"
+    cid = out.get("conflict_id")
+    if not out.get("changed"):
+        status = str(out.get("status") or "")
+        if status == "superseded":
+            return (f"\n被取代的记忆 #{mem_id} 此前已归档"
+                    f"（冲突 #{cid}），本次无需重复处理")
+        if status in ("kept_both", "dismissed"):
+            label = ("此前已标记为两者都保留" if status == "kept_both"
+                     else "此前已标记为误报")
+            return (f"\n取代未执行：记忆 #{mem_id} {label}"
+                    f"（冲突 #{cid}），本次未改动")
+        return (f"\n取代待人工处理：记忆 #{mem_id} "
+                f"{out.get('note') or '未被归档'}（冲突 #{cid}）")
+    return (f"\n已归档被取代的记忆 #{mem_id}"
+            f"（冲突 #{cid}，涉及 "
+            f"{len(out.get('archived_units') or [])} 条召回投影）")
 
 
 def _wiki_trigger_probe() -> None:
@@ -347,7 +565,7 @@ def _wiki_trigger_probe() -> None:
 
 
 def _score(args: dict) -> str:
-    """写后即评：给已写入的记忆打极性分（feedback explicit → 引擎立即重算 value/priority）。"""
+    """Agent 评分：独立 `agent` 通道，不与面板人工状态的 `explicit` 混用。"""
     tid = str(args.get("trace_id") or args.get("traceId") or "").strip()
     if not tid:
         raise _ToolError("memory_score 需要 trace_id 参数")
@@ -357,7 +575,7 @@ def _score(args: dict) -> str:
     try:
         engine_api.engine_request(
             "POST", "/api/v1/feedback",
-            body={"channel": "explicit", "polarity": polarity,
+            body={"channel": "agent", "polarity": polarity,
                   "magnitude": 1.0, "traceId": tid},
             timeout=30)
     except engine_api.EngineAuthError:
@@ -661,6 +879,65 @@ _TOOLS: list[dict] = [
                         "（可选）记忆类型，不传=fact。decision=做出的决策/选型；"
                         "fact=事实/结论/技术沉淀；preference=偏好/约定；"
                         "lesson=踩坑/教训。落在蒸馏表供面板筛选与 wiki 编译。"
+                    ),
+                },
+                "topic": {
+                    "type": "string",
+                    "description": (
+                        "（可选）主题标签，落到蒸馏表的 topic 列（面板分组与 "
+                        "wiki 正文前缀都用它）。给项目名或一句话概括即可，"
+                        "如「嵌入模型切换」；不传就按正文渲染。"
+                    ),
+                },
+                "supersedes": {
+                    "type": "integer",
+                    "description": (
+                        "（可选）被这条记忆**取代**的旧记忆 id（就是 "
+                        "memory_search 结果里的 id）。适用于「旧结论已过时、"
+                        "我这条才是新的」：写入成功后旧那条会被**归档** ——"
+                        "召回不再返回它、wiki 下次重编也不再含它（可逆，"
+                        "面板能恢复；同时记一条 superseded 冲突留痕）。"
+                        "旧方若已被手动加权，则拒绝自动归档、转人工处理。"
+                        "**拿不太准是哪条就别传** —— 传错会归档一条无关记忆；"
+                        "此时改用 note 说明，之后再人工处置。"
+                    ),
+                },
+                "source_session_id": {
+                    "type": "string",
+                    "description": (
+                        "（可选）来源会话 ID，仅用于溯源（记「这条记忆是从哪个"
+                        "会话写出来的」），不参与分组与召回排序。"
+                        "DSH 里就是环境变量 DSH_SESSION_ID 的值，形如 "
+                        "`session-<uuid>` 或带来源前缀的 `dsh:session-<uuid>`。"
+                        "**但不要为了填它专门多跑一次 shell 命令**"
+                        "（DSH 每次 shell 调用固定约 3.3 秒，不值得）；"
+                        "只在本次会话里**已经拿到过**这个值时才传。"
+                        "不传时服务端会尝试自动推断，推断不出就留空——"
+                        "留空完全正常，不影响写入与检索。"
+                    ),
+                },
+                "source_project": {
+                    "type": "string",
+                    "description": (
+                        "（可选）项目标识，决定这条记忆归入哪个项目桶（= wiki "
+                        "L1 的编译单位）。可给工作目录路径（如 `D:\\work"
+                        "\\AgentMemHub`，服务端按 DSH 规则编码成 "
+                        "`--D-work-AgentMemHub--`）、"
+                        "直接给编码、或给逻辑名（如 `dsh-dev`）。"
+                        "**不传时服务端推断为当前会话的工作区**；推断不出则回退"
+                        "按自然日分桶。同一项目的记忆进同一个桶，wiki 才能在 L1 "
+                        "层合并同类项——这是「按项目而非按天分桶」的目的。"
+                    ),
+                },
+                "ttl_days": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3650,
+                    "description": (
+                        "（可选）**显式过期**天数：到期后这条记忆退出召回与 wiki，"
+                        "但**不删除**（可在面板恢复）。缺省/`0` = 永不过期——"
+                        "只有确实是短期结论（临时约定、待验证的猜测、某个 PR 的 "
+                        "TODO）时才传，长期事实一律不传。上限 3650 天。"
                     ),
                 },
                 "note": {"type": "string", "description": _NOTE_DESC},

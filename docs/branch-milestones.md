@@ -24,6 +24,9 @@
 | **2026-10-04** | **⑨ 两轮全面体检 + 全量重跑收敛** | 12 处缺陷（含两处会**丢数据 / 静默失效**）；全量重跑收敛到 **21 域 / 396 页**，记忆覆盖 **98.6%**、跨域重复页 0、链接验收 0 未解析 |
 | **2026-10-15 ~ 10-22** | **⑩ 外部文档投喂转译层** | 知识来源从"对话"扩到"文档"——素材登记层 + 三段物料（raw/mirror/kb）+ 8 类格式全覆盖；MCP 三工具 + 面板投喂视图 |
 | **2026-10-18 ~ 10-23** | **⑪ 面板 UI 统一重做** | 四标签页（会话 / 记忆 / wiki / 设置）+ 知识库三子视图（浏览 / 运维 / 投喂）+ 记忆溯源可点 + 配置只读体检 |
+| **2026-10-23** | **⑫ 增量更新的放大倍数** | 12 条新记忆曾要跑近一小时——根因是重编范围放大二十多倍；改会话分桶 + L2 页级重编 + 投影只算变化页（188s → 0.4s） |
+| **2026-12-13** | **⑬ 4.0 瘦身轨道：停采、隔离、配置可编辑** | 采集链路从"默认开"改为"默认关且可回退"；推翻"配置只读是刻意的"，写回只动值那一段 |
+| **2026-12-13** | **⑭ 记忆生命周期 P1：supersede + TTL** | 记忆第一次能**退场**（到期只退召回与 wiki、账本不删）与**被取代**（声明式，不重新蒸馏） |
 
 ---
 
@@ -214,6 +217,96 @@ ID 经项目客户端实测探测确认（`mimo-v2.6` / `mimo-v2.5-flash` 均不
 
 ---
 
+## ⑬ 4.0 瘦身轨道：停采、隔离、配置可编辑（12-13）
+
+**解决什么**：三件彼此相连的事 —— ① 采集链路先**停掉并隔离**（独立配置 / 数据 / 日志 / 产物，
+随时可切回）；② **配置写回**（此前判定"只读是刻意的"，本次推翻）；③ 收口 P3 的静默成功。
+阶段状态与两条被关闭的决议汇总在本文；对外功能与当前待办见 README 的 v4.0.0 Roadmap 与「4.0 已知问题与待办」。
+
+**为什么是"大分支 + 数据隔离"而不是新项目**：要瘦掉的是**采集层**，而记忆读写、六路召回、
+生命周期、两级 wiki、投喂、日志、通知、快照都要保留 —— 另起项目等于重写并丢掉 227 页 L1 +
+300 页 L2 与 254 条项目分桶。隔离让这个选择**可逆**。
+
+**隔离**：`agentmemhub.slim.yaml`（`AGENTMEMHUB_CONFIG` 指向它）+ `database_slim/` +
+`logs_slim/`（`AGENTMEMHUB_LOG_DIR`，进程级）+ `exports/wiki_work_slim/`，与主版本并行；
+`ingest.enabled: false` 时 `sync` 打印提示并**退出 0**（"没配"不是"失败"）。
+四处产物全在 `.gitignore` 里 ⇒ 切分支不丢、也不脏工作区。
+
+**配置可编辑**：`config_doc.set_value` **只替换该行的值那一段**（注释 / 键顺序 / 缩进 / CRLF
+一字节不动，`yaml.safe_dump` 式整篇重排才是当初误判"写 yaml 必丢注释"的原因）+
+`config._CONFIG_META` **键白名单（未登记即只读）** + `config_write` 三层保护（类型校验 →
+落盘自检 → `.bak` + 原子替换）；`PUT /api/config` + `GET /api/config/schema` + 设置页内联编辑。
+
+**抓到的三个真 bug**：
+① `GET /api/config` 读 `PROJECT_ROOT/agentmemhub.yaml`、`PUT` 却写 `Config._file_path` ——
+设了 `AGENTMEMHUB_CONFIG` 时**显示 A、写 B**（界面看着没变，磁盘上已经变了）；
+② `rag` 段**不跟随** `AGENTMEMHUB_CONFIG`（自己直读 `PROJECT_ROOT`）—— 换成 slim 配置后
+模型列表仍是旧的；③ `fetch_model` 登记进 `models.json` 而 `rag/config.py` 从 yaml 读 ——
+**下载了、注册了、列表里却没有**（并入 `rag.models` 后消失）。
+
+**关闭两项**（均 2026-12-13 用户拍板）：**P2e**（合并 `wiki_triggers` / `feed.formats` 的 overrides）——它们不是配置而是
+**运行时状态**（`fired` 与之同文件、`feed` 的 `[]` 三态、面板热改立即生效而 yaml 要重启），
+代价大于收益，替代做法是加「固化到 yaml」按钮；**P4**（物理删 `adapters/`）——用户决定保留、
+只默认关，故 [`import-refactor-plan.md`](import-refactor-plan.md) §P2 的前提仍成立、不必重写。
+
+**效果**：全量 **1767 passed**；`distill` / `score` 的退出码让 cron 与 CI 终于能察觉"整次全失败"
+（fail-open 不变）；`feat/slim-4.0` 与 `feat/project-bucket` 可双向 `git switch`（实测过，ignored
+产物不随分支移动）。
+
+---
+
+## ⑭ 记忆生命周期 P1：文本级 supersede + TTL 硬过期（12-13）
+
+**解决什么**：两条"让记忆退场或纠错"的能力 —— ① **文本级 supersede**（新结论取代旧结论，
+是**声明**而不是重新蒸馏一遍）；② **TTL 硬过期**（M1 的衰减只是"越来越不重要"，
+永远不会出局，临时性结论就与长期事实混在同一个召回池里）。
+
+**P1a 文本级 supersede**：`conflicts.declare_supersede()` + `memory_unit_id()`；
+MCP `memory_save` 新增 `topic` / `supersedes` 两个可选参数（**required 仍只有 `content`**，
+五个记忆工具的响应契约不动）。关键改动是**把 supersede 挪出蒸馏的 `try`** ——
+原实现"只有蒸馏成功才记冲突"，于是蒸馏失败时用户明确说的"这取代了那条"被静默丢掉。
+
+**P1b TTL 硬过期**：`memory_save(ttl_days)` → `distilled_memories.expires_at`；
+到期只**退出召回与 wiki 编译输入**，账本从不删行（所以可以续期/取消）；
+`units` 的**双投影都要收割**（`dst_` / `mcp_`），否则收割完下一轮又被补回来；
+三个触发点（distill S3 前 / `memory_save` 提交后 / `sync` 的**向量化之后** —— 摄取链路
+只认源库、会把过期条目重新嵌回投影）。面板加「过期」列 + 「含过期」开关 + 取消/续期。
+
+**三个踩坑**：① `stats.expired` 不能复用带存活过滤的 `wsql`（会恒为 0，要用公共口径 + `_dead`）；
+② `test_memory_save_importance_commits` 用 `idx.execute.call_args`（**最后一次**调用）断言，
+被"写入后顺带收割"打断，改为 `call_args_list` + `any(...)`；
+③ **生产 `session_rag.db` 从没跑过 `ensure_distill_schema`** —— `expires_at` 是 P1b-1 才加的列，
+面板对着真实库直接 500 `no such column: m.expires_at`（单测 fixture 建了列所以全绿）。
+只读连接（`mode=ro`）不能 ALTER ⇒ 三个读点用 `PRAGMA table_info` 探测，缺列时 TTL 降级成
+"永不过期"、`expire` 端点给 503 + 可执行提示。**教训："新列"要么读取前确保迁移，
+要么读取侧必须假设它不存在。**
+
+**效果**：全量 **1799 passed / 1 skipped**；真实库实测报表 200（4149 条，`expires_at=0`）。
+设计与实施记录见 [`memory-lifecycle.md`](memory-lifecycle.md) §15。
+
+## ⑮ 审计清零：安全边界 / 可靠性兜底 / 投喂与通知（12-17）
+
+**解决什么**：上一轮盘点出的 16 条审计待定按「先安全、再可靠性、再余项、最后文档」清零。
+
+- **安全**：`_same_site_guard` 加回环 Host 白名单（防 DNS rebinding）；`failures` / `retry` /
+  `align` 补 `_wiki_out_guard_any` / `_wiki_db_guard`；`GET /api/config` 服务端脱敏
+  （`entries` / `drift.*` / `env_overrides` 的敏感值 → `***` + `masked=true`）。
+- **可靠性**：在线 linkfix 异常兜底（照常刷基线 + `linkfix_error` 事件）；独立聚合 manifest
+  给未写成的域补 `drop_ids`；自动触发透传 `should_stop`（跨进程旗标 + `POST /api/wiki/trigger/stop`
+  + 面板按钮）；锁 OSError 改**保守跳过**（原先是退化为不锁）。
+- **余项**：`rag.cli` / `rag.eval` 接 `ValueStore`（归档记忆不再被 CLI/eval 召回）；
+  feed `mirror_path` / `converted` / `.doc` 推白名单 / SSRF 逐跳 DNS + 钉址；
+  notify 连续失败 3 次冷却 600 秒（`skipped=circuit_open`）。
+- **配置/文档**：`rag.embed.*` / `rag.write.*` 写进 example、`rag.retrieval.page.*` 以注释示例呈现；
+  `models.py` 系统注入正则补 `re.MULTILINE`（注释的「行首」才真生效）；docs/API / logging /
+  panel / wiki / config / feed / notify / data-architecture / config-editable / AGENTS 同步；
+  逐项记录见本节与 README 的 4.0 说明。
+
+**效果**：全量 **1866 passed / 1 skipped**（137.04s）。未动的历史旧账（38 条 L1 未引用、
+feed 项目分桶、rerank、`memory-deletion` 设计等）仍在 README《4.0 已知问题与待办》/ §即将做。
+
+---
+
 ## 即将做（Roadmap）
 
 按优先级（**当前主推 1～2**）：
@@ -344,7 +437,8 @@ Gemini CLI / CodeBuddy）、记忆折叠压缩（超长会话压缩、相邻轮�
 ## 与 `main` 的关系（摘要）
 
 - 两条线**暂不合并**；接口差异（09-22 实测）：HTTP **42** vs 28、CLI **20** vs 17、
-  MCP 五工具一致
-- 分支现领先 `main` **25 个提交**（57 文件 / +12927 −175）
+  MCP 五工具一致；此后新增 3 个 HTTP 端点（`PUT /api/config`、`GET /api/config/schema`、
+  `POST /api/memories/{mid}/expire`）→ **45** vs 28
+- 分支现领先 `main` **39 个提交**（105 文件 / +12788 −546）
 - **通用修复回移**的详细清单、优先级与注意事项，见
   [`branch-divergence.md`](branch-divergence.md)

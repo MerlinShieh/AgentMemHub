@@ -51,14 +51,41 @@ def _split_inline_comment(rest: str) -> tuple[str, str]:
 
     `#` 紧跟非空白字符时视为值的一部分（URL 锚点 `http://x/#y` 不能拆）。
     """
-    idx = rest.find("#")
+    idx = -1
+    # 只有**值本身以引号开头**才按引用标量扫描。YAML 普通标量里的撇号
+    # （it's fine # 注释）不是引号段起点，否则尾注释会被错误留在值里。
+    start = len(rest) - len(rest.lstrip())
+    quoted = start < len(rest) and rest[start] in ("'", '"')
+    if quoted:
+        quote = rest[start]
+        i = start + 1
+        while i < len(rest):
+            ch = rest[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                # YAML 单引号内两个连续单引号表示字面单引号。
+                if quote == "'" and i + 1 < len(rest) and rest[i + 1] == "'":
+                    i += 2
+                    continue
+                i += 1
+                break
+            i += 1
+        for j in range(i, len(rest)):
+            if rest[j] == "#" and (j == 0 or rest[j - 1].isspace()):
+                idx = j
+                break
+    else:
+        for i, ch in enumerate(rest):
+            if ch == "#" and (i == 0 or rest[i - 1].isspace()):
+                idx = i
+                break
     if idx < 0:
         return rest.rstrip(), ""
     head = rest[:idx]
     if not head.strip():
         return "", rest[idx + 1:].strip()
-    if not head.endswith((" ", "\t")):
-        return rest.rstrip(), ""
     return head.rstrip(), rest[idx + 1:].strip()
 
 
@@ -125,11 +152,144 @@ def to_leaves(entries: list[dict[str, Any]]) -> dict[str, str]:
     return {e["path"]: e["value_raw"] for e in entries if not e["is_section"]}
 
 
-def load_annotated(path: Path | str | None = None) -> dict[str, Any]:
-    """读配置文件并返回面板要的全部信息；文件不存在时 `exists=False`（不抛）。"""
+def set_value(text: str, path: str, raw_value: str) -> tuple[str, dict[str, Any]]:
+    """把**某一行**的值换成 `raw_value`，其余一个字节都不动。
+
+    为什么不用 `yaml.safe_dump`
+    ==========================
+    它会把这 280 行文件重排成 PyYAML 的风格：注释全丢、键顺序按字典序、
+    缩进统一 —— 用户手写的分节说明与对齐全部消失。**注释是这份 yaml 的主要价值**
+    （见模块 docstring），所以只能做「行内定点替换」。
+
+    替换范围精确到 **值那一段**：`_split_inline_comment` 返回的 `value` 恒为
+    `rest` 的 rstrip 前缀，于是 `m.start(3) + len(value)` 就是插入点，其右侧的
+    行尾空白与 `# 注释` 原样留在原处 —— 不需要重建整行（重建会破坏对齐）。
+
+    返回 `(new_text, meta)`；`meta` 里 `old_raw` 是替换前的原样文本。
+    找不到键 → `KeyError`；键是 section（`web:` 这种）→ `ValueError`。
+
+    换行风格：CRLF 文件改完仍是 CRLF —— 用**原文件**的分隔符重组。
+    """
+    entries = parse_annotated(text)
+    hit = next((e for e in entries if e["path"] == path), None)
+    if hit is None:
+        raise KeyError(path)
+    if hit["is_section"]:
+        raise ValueError(f"{path} 是分节而不是键，只能改叶子键")
+
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)              # 末尾空串会被 join 还原
+    i = hit["line"] - 1
+    line = lines[i]
+    m = _KEY_RE.match(line)
+    if not m:                           # parse_annotated 已保证能匹配，这里兜底
+        raise ValueError(f"{path} 所在行无法解析：{line!r}")
+    start = m.start(3)
+    old_raw, _inline = _split_inline_comment(m.group(3))
+    lines[i] = line[:start] + raw_value + line[start + len(old_raw):]
+    return nl.join(lines), {
+        "path": path,
+        "line": hit["line"],
+        "old_raw": old_raw,
+        "new_raw": raw_value,
+        "changed": old_raw != raw_value,
+    }
+
+
+def insert_subtree(text: str, path: str, key: str,
+                   children: "list[tuple[str, str]]",
+                   *, comment: str = "") -> tuple[str, dict[str, Any]]:
+    """在分节 `path` 的末尾**追加**一段子树（`key:` + 若干 `k: v`），其余不动。
+
+    这是 `set_value` 的补充：`set_value` 只能换「已有叶子键的值」，而
+    注册一个新模型需要**整段新增**（`rag.models.<id>` 下有十个键），
+    用 `set_value` 做不到，用 `yaml.safe_dump` 又会毁掉全部注释。
+
+    插入位置：分节 `path` 之下的**最后一个子行之后**（跳过尾随空行）。
+    缩进照抄该分节既有子行的缩进（路径 `rag` 下是 2 空格，`models` 的子项是 4）——
+    不写死 2/4，因为用户可能用别的宽度。
+
+    参数 `children` 是**已序列化好的 yaml 原文**列表 `[("dim", "512"), ...]`：
+    本函数不猜类型、不加引号（引号策略属调用方，见 `config_write.model_entry`）。
+
+    找不到 `path` → `KeyError`；`path` 不是分节 → `ValueError`。
+    换行风格与 `set_value` 一致：按原文件的 CRLF/LF 重组。
+    """
+    entries = parse_annotated(text)
+    parent = next((e for e in entries if e["path"] == path), None)
+    if parent is None:
+        raise KeyError(path)
+    if not parent["is_section"]:
+        raise ValueError(f"{path} 是键而不是分节，不能往里插入子项")
+    if not key or ":" in key or key[0] in " -#":
+        raise ValueError(f"子项名不合法：{key!r}")
+
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)
+    p_idx = parent["line"] - 1
+
+    def indent_of(idx: int) -> int:
+        raw = lines[idx]
+        return len(raw) - len(raw.lstrip(" "))
+
+    p_indent = indent_of(p_idx)
+    child_indent = None
+    for e in entries:
+        if e["line"] > parent["line"] and e["depth"] == parent["depth"] + 1:
+            child_indent = indent_of(e["line"] - 1)
+            break
+    if child_indent is None or child_indent <= p_indent:
+        child_indent = p_indent + 2
+
+    end = len(lines)
+    for i in range(p_idx + 1, len(lines)):
+        if not lines[i].strip():
+            continue
+        if indent_of(i) <= p_indent:
+            end = i
+            break
+    while end > p_idx + 1 and not lines[end - 1].strip():
+        end -= 1
+
+    pad = " " * child_indent
+    pad2 = " " * (child_indent + 2)
+    block: list[str] = []
+    if comment:
+        block.append(f"{pad}# {comment.lstrip('# ')}")
+    block.append(f"{pad}{key}:")
+    for k, v in children:
+        block.append(f"{pad2}{k}: {v}")
+    lines[end:end] = block
+    return nl.join(lines), {
+        "path": f"{path}.{key}",
+        "line": end + 1,
+        "inserted": key,
+    }
+
+
+def default_config_path() -> Path:
+    """面板「显示」与「写回」共用的那一个 yaml。
+
+    **必须是同一个函数**。这里曾硬编码 `PROJECT_ROOT/agentmemhub.yaml`，而写回
+    走 `Config._file_path`（会认 `AGENTMEMHUB_CONFIG` / `AGENTMEMHUB_CONFIG_DIR`）——
+    于是设了环境变量时面板会**显示 A、写 B**：改完界面还是旧值，磁盘上却已变了
+    一行。这类 bug 不报错、不崩溃，只让人怀疑自己。
+    """
+    from agentmemhub import config as hub_config
     from agentmemhub.config import PROJECT_ROOT
 
-    p = Path(path) if path else (PROJECT_ROOT / "agentmemhub.yaml")
+    p = getattr(hub_config.config(), "_file_path", None)
+    return Path(p) if p else (PROJECT_ROOT / "agentmemhub.yaml")
+
+
+def load_annotated(path: Path | str | None = None) -> dict[str, Any]:
+    """读配置文件并返回面板要的全部信息；文件不存在时 `exists=False`（不抛）。
+
+    `path=None` 时跟随**实际生效**的配置文件（见 `default_config_path`）。
+    """
+    from agentmemhub.config import PROJECT_ROOT
+
+    p = Path(path) if path else default_config_path()
     if not p.exists():
         return {"file": str(p), "exists": False, "lines": 0,
                 "entries": [], "env_overrides": list(ENV_OVERRIDES)}
@@ -187,7 +347,9 @@ def diff_example(
     """
     from agentmemhub.config import PROJECT_ROOT
 
-    local_p = Path(local_path) if local_path else (PROJECT_ROOT / "agentmemhub.yaml")
+    # 与 load_annotated / write_key 读同一份：设了 AGENTMEMHUB_CONFIG 还拿
+    # 生产根 yaml 去比会报出假的 missing/obsolete/changed。
+    local_p = Path(local_path) if local_path else default_config_path()
     ex_p = Path(example_path) if example_path else (PROJECT_ROOT / EXAMPLE_NAME)
 
     if not ex_p.exists():

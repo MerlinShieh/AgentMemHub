@@ -19,14 +19,16 @@
   它本来就不在 manifest 基线里，编译输入里去掉它，diff 依然是零。
 * **硬删除**：真删 —— 蒸馏表行 + units 投影 + 向量（FTS 由触发器同步）。
   **不可恢复**（除非从源库重蒸），所以接口层要求显式 `confirm`。
-  删完必须**重建 manifest**，否则 align 会把这批 id 报成"失去输入"而触发
-  一次毫无意义的重编（页面里本来就引用不到它们）。
+  删完必须把这几条 id **从 manifest 基线里摘掉**（不是重做全库快照），否则
+  align 会把这批 id 报成"失去输入"而触发一次毫无意义的重编（页面里本来
+  就引用不到它们）；而全库快照会把同批**其余**待更新记忆一起记成已编译。
 """
 
 from __future__ import annotations
 
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,8 +44,8 @@ MODES = (MODE_SOFT, MODE_HARD)
 
 
 def _index_db() -> str:
-    from agentmemhub.rag.config import load_settings
-    return str(load_settings().index_db)
+    from agentmemhub.paths import index_db
+    return str(index_db())
 
 
 def _resolve(l1_dir: Path | str = "", db: str = "") -> tuple[str, str] | dict[str, Any]:
@@ -59,13 +61,22 @@ def _resolve(l1_dir: Path | str = "", db: str = "") -> tuple[str, str] | dict[st
 
 
 def _pending_ids(l1_dir: str, db: str) -> dict[str, Any]:
-    """待更新 id 集合 + diff 原始结果（added + changed，去重保序）。"""
+    """待更新 id 集合 + 每个 id 的变更种类（added / changed）。"""
     mf = wm.load_manifest(wm.manifest_path(l1_dir, "l1"))
     if mf is None:
         return {"error": "缺少 manifest_l1.json（编译清单）—— 先跑一次编译建立锚点"}
     d = wm.diff_manifest(mf, db)
-    ids = list(dict.fromkeys(list(d["added"]) + list(d["changed"])))
-    return {"ids": ids, "diff": d, "manifest": mf}
+    # 用完整清单而不是展示用的截断清单：待更新可以超过 200 条，旧实现会让
+    # 后面的记忆永远不出现在这里，连“先重编再处理”的入口都看不到。
+    added = list(d.get("added_all") if "added_all" in d else d["added"])
+    changed = list(d.get("changed_all") if "changed_all" in d else d["changed"])
+    ids = list(dict.fromkeys(added + changed))
+    kinds = {int(i): "added" for i in added}
+    kinds.update({int(i): "changed" for i in changed})
+    return {"ids": ids, "kinds": kinds,
+            "added_set": set(int(i) for i in added),
+            "changed_set": set(int(i) for i in changed),
+            "diff": d, "manifest": mf}
 
 
 def _readonly(db: str) -> sqlite3.Connection:
@@ -110,6 +121,8 @@ def pending(*, l1_dir: Path | str = "", db: str = "",
         items = _rows(conn, ids)
     finally:
         conn.close()
+    for it in items:
+        it["pending_kind"] = st["kinds"].get(int(it["id"]), "")
     if limit and limit > 0:
         items = items[:limit]
     return {
@@ -152,15 +165,31 @@ def ignored(*, l1_dir: Path | str = "", db: str = "",
             "items": items}
 
 
-def _filter_pending(ids: list[int], l1: str, db: str) -> tuple[list[int], list[dict]]:
+def _filter_pending(ids: list[int], l1: str, db: str, *,
+                    allow_changed: bool) -> tuple[list[int], list[dict]]:
     """只保留**待更新**的 id；其余按原因回报（不静默丢弃）。"""
     st = _pending_ids(l1, db)
     if "error" in st:
         return [], [{"reason": st["error"]}]
-    ok_set = set(st["ids"])
-    accepted = [i for i in ids if i in ok_set]
-    rejected = [{"id": i, "reason": "不在待更新列表里（已进 wiki 或本来就没有变更）"}
-                for i in ids if i not in ok_set]
+    added, changed = st["added_set"], st["changed_set"]
+    accepted = []
+    rejected = []
+    for i in ids:
+        if i in added:
+            accepted.append(i)
+        elif i in changed and allow_changed:
+            accepted.append(i)
+        elif i in changed:
+            # changed 已经被旧页面引用；硬删会让 [m<id>] 变成死引用，而把
+            # 基线一摘，align 反而不再报缺失。这里必须整批拒绝、零写入。
+            rejected.append({
+                "id": i, "pending_kind": "changed",
+                "reason": "内容已进 wiki 且本轮发生变更；硬删会留下死引用。"
+                          "请先重编，或按 docs/memory-deletion.md 的墓碑机制处理"})
+        else:
+            rejected.append({
+                "id": i, "pending_kind": "",
+                "reason": "不在待更新列表里（已进 wiki 或本来就没有变更）"})
     return accepted, rejected
 
 
@@ -183,7 +212,14 @@ def drop(*, ids: list[int], mode: str = MODE_SOFT, confirm: bool = False,
         return r
     l1, db = r
 
-    accepted, rejected = _filter_pending(list(dict.fromkeys(ids)), l1, db)
+    requested = list(dict.fromkeys(ids))
+    accepted, rejected = _filter_pending(
+        requested, l1, db, allow_changed=(mode == MODE_SOFT))
+    # 硬删是不可恢复动作：任何一个 id 不合格就整批拒绝，绝不先删掉合格项。
+    # 软删仍可部分成功，并把每个被拒项的原因如实返回。
+    if mode == MODE_HARD and rejected:
+        return {"dropped": 0, "mode": mode, "rejected": rejected,
+                "error": "硬删除请求包含不允许删除的 id，整批未执行（原因见 rejected）"}
     if not accepted:
         return {"dropped": 0, "mode": mode, "rejected": rejected,
                 "error": "没有任何 id 属于待更新列表（拒绝原因见 rejected）"}
@@ -193,6 +229,9 @@ def drop(*, ids: list[int], mode: str = MODE_SOFT, confirm: bool = False,
     else:
         res = _hard_drop(accepted, db, l1)
     res.update({"mode": mode, "rejected": rejected})
+    if mode == MODE_SOFT and rejected:
+        res["note"] = (res.get("note", "")
+                       + "；被拒项见 rejected")
     return res
 
 
@@ -213,7 +252,8 @@ def _soft_drop(ids: list[int], db: str) -> dict[str, Any]:
     finally:
         idx.close()
     return {"dropped": n, "ids": ids,
-            "note": "已标记为「不进 wiki」；记忆仍存在、仍可召回，可 restore 取消"}
+            "note": "已标记为「不进 wiki」；记忆仍存在、仍可召回，可 restore 取消。"
+                    "若其中包含 changed，下次增量重编会移除旧页面里的引用"}
 
 
 def _hard_drop(ids: list[int], db: str, l1: str) -> dict[str, Any]:
@@ -228,34 +268,63 @@ def _hard_drop(ids: list[int], db: str, l1: str) -> dict[str, Any]:
     重建 manifest 是关键一步：库里行没了而 manifest 还留着 → align 会报"失去输入"→
     明明页面里引用不到它们，却触发一次无意义的重编。
     """
-    from agentmemhub.distill import drop_agent_write_unit, drop_projection
+    from agentmemhub.memory_identity import (
+        drop_memory_units, ensure_memory_identity_schema)
     from agentmemhub.rag.ingest import open_index
     idx = open_index(db)
     hashes: list[str] = []
     proj = 0
     try:
+        ensure_memory_identity_schema(idx)
         q = ",".join("?" * len(ids))
         hashes = [h for (h,) in idx.execute(
             "SELECT content_hash FROM distilled_memories WHERE id IN (%s)" % q,
             ids) if h]
-        for h in hashes:
-            proj += drop_projection(idx, h)          # dst_（蒸馏投影）
-            proj += drop_agent_write_unit(idx, h)    # mcp_（直写落账）
         cur = idx.execute(
             "DELETE FROM distilled_memories WHERE id IN (%s)" % q, ids)
-        idx.commit()
         n = cur.rowcount
+        for h in set(hashes):
+            # 同内容可能还被另一条有效账本记录共享；只有没人再需要才删除
+            # 召回投影，避免删一条让另一条也“凭空消失”。
+            still = idx.execute(
+                "SELECT 1 FROM distilled_memories WHERE content_hash=?"
+                " AND status IN ('new','similar') LIMIT 1", (h,)).fetchone()
+            if not still:
+                proj += drop_memory_units(idx, h, clean=True)
+        idx.commit()
     finally:
         idx.close()
 
-    # 重建 manifest（从库当前状态）。此时这些 id 已不存在，自然不会进基线。
+    # 只把「被删掉的 id」从旧基线里摘掉 —— **不要重做全库快照**（2026-12-08 修）。
+    # 全库快照（`build_manifest("l1", db)`）的语义是"库里现在有什么"，于是：
+    #   · 同批**其余**待更新记忆（用户没勾选的 added/changed）被记成已编译 →
+    #     它们之后再也不会被判成脏，页面永远停在旧内容；
+    #   · 之前因失败被 `drop_sessions`/`drop_ids` 剔除的会话，只要库还在就被
+    #     重新补进基线 → 那次失败从此无人重试。
+    # `build_manifest` 的 docstring 讲的"永久掩盖"正是这两个场景。
     mf = wm.load_manifest(wm.manifest_path(l1, "l1"))
     snap: dict[str, Any] = {}
     if mf is not None:
         try:
-            mf2 = wm.build_manifest("l1", db)
-            wm.write_manifest(wm.manifest_path(l1, "l1"), mf2)
-            snap = {"manifest_inputs": mf2["n_inputs"]}
+            gone = {str(i) for i in ids}
+            inputs = dict(mf.get("inputs") or {})
+            removed = sum(1 for k in list(inputs) if k in gone)
+            for k in list(inputs):
+                if k in gone:
+                    inputs.pop(k, None)
+            sessions = dict(mf.get("sessions") or {})
+            for key, mids in list(sessions.items()):
+                kept = [m for m in mids if str(m) not in gone]
+                if kept:
+                    sessions[key] = kept
+                else:
+                    sessions.pop(key, None)
+            mf["inputs"] = inputs
+            mf["sessions"] = sessions
+            mf["n_inputs"] = len(inputs)
+            mf["generated_at"] = datetime.now().isoformat(timespec="seconds")
+            wm.write_manifest(wm.manifest_path(l1, "l1"), mf)
+            snap = {"manifest_inputs": len(inputs), "manifest_removed": removed}
         except Exception as e:                  # noqa: BLE001 —— 重建失败不回滚删除
             snap = {"manifest_error": "%s: %s" % (type(e).__name__, str(e)[:160])}
     return {"dropped": n, "ids": ids, "projections_removed": proj,

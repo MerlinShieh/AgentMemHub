@@ -88,6 +88,11 @@ def run_eval(
     log = log or logging.getLogger("asrag.eval")
     spec = settings.active_spec
     embedder = embedder or get_embedder(spec, settings=settings)
+    # 读侧价值 join：与 rag_bridge.search 同一口径。缺了它，被归档锁 0 的
+    # （manual_value=0）unit 会照样出现在 eval/bench 的命中里 —— 评测结果与
+    # 线上召回不一致，还掩住了「归档仍能召回」的回归。
+    from .memstore import ValueStore
+    vstore = ValueStore(settings.index_db)
     gold_map = {c.id: gold_conversations(settings.index_db, c) for c in cases}
     report: dict = {
         "model": spec.id, "dim": spec.dim, "k": k,
@@ -100,7 +105,9 @@ def run_eval(
         precisions: list[float] = []
         for c in cases:
             hits = hybrid_search(settings, c.query, embedder=embedder,
-                                 k=k, mode=mode, expand_turns=False, log=log)
+                                 k=k, mode=mode, expand_turns=False, log=log,
+                                 value_provider=vstore,
+                                 no_decay_ids=vstore.no_decay_ids)
             per_case[c.id] = first_hit_rank(hits, c)
             gold = gold_map[c.id]
             if gold:

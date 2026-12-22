@@ -16,6 +16,7 @@ CLI 在 P0 > 0 时返回**非零退出码**，可直接当提交/巡检门槛。
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,11 +25,19 @@ REQUIRED_FM = ("title", "origin", "doc", "doc_time")
 _LEVEL_ORDER = {"P0": 0, "P1": 1, "P2": 2}
 
 
+#: frontmatter 的定界行：**独占一行**的 `---`（可带尾随空白）。
+#: 不能用 `text.split("---", 2)` —— 标题或 `source_ref` 里出现连续短横线
+#: （`https://x.com/a---b` 很常见）就会从引号中间切断，`yaml.safe_load` 抛错
+#: ⇒ 返回 `{}` ⇒ 健康素材被判成两条 P0（`fm_missing` + `doc_mismatch`），
+#: `feed lint` 的退出码门槛从此恒红（2026-12-08 审计发现）。
+_FM_FENCE = re.compile(r"(?m)^---[ \t]*$")
+
+
 def _fm_of(text: str) -> dict:
     """解析 kb 页面的 frontmatter（YAML 块）。解析不了返回空 dict。"""
     if not text.startswith("---"):
         return {}
-    parts = text.split("---", 2)
+    parts = _FM_FENCE.split(text, maxsplit=2)
     if len(parts) < 3:
         return {}
     try:
@@ -108,6 +117,12 @@ def run_lint(*, config=None, with_index: bool = True,
             elif str(r.get("status")) == "failed":
                 add("P1", "failed_material", doc,
                     "转译失败（%s）：%s" % (kind or "-", (r.get("error") or "")[:100]))
+            elif str(r.get("status")) in ("received", "converted"):
+                # 中间态不是终态：进程被杀/磁盘异常会让它永远停在这里，
+                # 旧版 lint 对 received/converted 直接 continue，等于隐形。
+                add("P1", "incomplete_ingest", doc,
+                    "素材停在 %s，上次投喂未完成（可重投/retry；若正在处理可忽略）"
+                    % r.get("status"))
             continue
         kb_file = _kb_file_of(kb_dir, doc)
         if not kb_file.is_file():
@@ -153,8 +168,8 @@ def run_lint(*, config=None, with_index: bool = True,
     if with_index:
         try:
             from agentmemhub.rag.ingest import open_index
-            from agentmemhub.rag.config import load_settings
-            idx = open_index(index_db or load_settings().index_db)
+            from agentmemhub.paths import index_db as _default_index
+            idx = open_index(index_db or _default_index())
             try:
                 rows_idx = idx.execute(
                     "SELECT doc_id, wiki_path, origin FROM units"

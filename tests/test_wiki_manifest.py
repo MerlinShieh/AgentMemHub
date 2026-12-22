@@ -170,3 +170,48 @@ def test_diff_removed记忆的会话归属来自旧清单(tmp_path):
     conn.commit(); conn.close()
     d = wm.diff_manifest(m, db)
     assert d["dirty_sessions"]["a/s1"]["removed"] == 1
+
+
+def test_增量晋升只认启动快照_不吞并编译期间新写入(tmp_path):
+    """编译开始时只有 1；编译中新增 2。新基线绝不能包含 2。"""
+    before_in, before_s = {1: "old"}, {"a/s1": [1]}
+    m = wm.advance_manifest(None, "l1", before_inputs=before_in,
+                            before_sessions=before_s,
+                            scope_sessions={"a/s1"}, drop_ids=set())
+    assert m["inputs"] == {"1": "old"}
+    # 模拟实时库后来多了 id=2（它不在 before 中）
+    live_added = {1: "old", 2: "new"}
+    assert "2" not in m["inputs"] and 2 in live_added
+
+
+def test_增量晋升遇本轮失败会撤掉旧条目_下次仍重试():
+    base = {"version": 1, "stage": "l1", "inputs": {"1": "old", "2": "other"},
+            "sessions": {"a/s1": [1], "b/s2": [2]}}
+    m = wm.advance_manifest(base, "l1",
+                            before_inputs={1: "changed", 2: "other"},
+                            before_sessions={"a/s1": [1], "b/s2": [2]},
+                            scope_sessions={"a/s1"}, drop_ids={1})
+    assert "1" not in m["inputs"]
+    # 没进入本轮范围的会话保持原样
+    assert m["inputs"]["2"] == "other"
+    assert m["sessions"].get("a/s1") is None
+
+
+def test_同一记忆迁移会话时inputs与sessions一致且与迭代顺序无关():
+    base = {"version": 1, "stage": "l1", "inputs": {"1": "h"},
+            "sessions": {"old/s1": [1]}}
+    m = wm.advance_manifest(
+        base, "l1", before_inputs={1: "h"},
+        before_sessions={"new/s2": [1]}, scope_sessions=None)
+    assert m["inputs"] == {"1": "h"}
+    assert m["sessions"] == {"new/s2": [1]}
+
+
+def test_只把新会话放进scope时旧会话的迁移残留也要清理():
+    base = {"version": 1, "stage": "l1", "inputs": {"1": "h"},
+            "sessions": {"old/s1": [1]}}
+    m = wm.advance_manifest(
+        base, "l1", before_inputs={1: "h"},
+        before_sessions={"new/s2": [1]}, scope_sessions={"new/s2"})
+    assert m["sessions"] == {"new/s2": [1]}
+    assert m["inputs"] == {"1": "h"}

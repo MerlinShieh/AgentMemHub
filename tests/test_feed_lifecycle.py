@@ -316,3 +316,71 @@ def test_体检_报告可读且P0提示退出码(tmp_path, cfg):
     assert "P0" in txt and "退出码 1" in txt
     # JSON 可序列化（CLI --json 用）
     assert json.loads(json.dumps(res, ensure_ascii=False))["p0"] >= 1
+
+def test_frontmatter_值里含三连横线也能解析():
+    """标题 / `source_ref` 里的 `---` 不能把 frontmatter 切断。
+
+    旧实现用 `text.split("---", 2)`：`https://x.com/a---b` 这种 slug 会让
+    切点落在引号中间 → `yaml.safe_load` 抛错 → 返回 `{}` → 健康素材被判
+    `fm_missing` + `doc_mismatch` 两条 P0，`feed lint` 的退出码门槛从此恒红。
+    """
+    import yaml
+
+    from agentmemhub.feed.lint import _fm_of
+
+    fm = {"title": "a---b", "origin": "external", "doc": "abc", "doc_time": 1,
+          "source_ref": "https://x.com/a---b"}
+    text = "---\n" + yaml.safe_dump(fm, allow_unicode=True) + "---\n\n正文"
+    got = _fm_of(text)
+    assert got.get("title") == "a---b", got
+    assert got.get("source_ref") == "https://x.com/a---b", got
+
+
+def test_发布抛异常落failed终态_不再卡在converted(tmp_path, cfg, monkeypatch):
+    from agentmemhub.feed.store import MaterialStore
+    monkeypatch.setattr(MaterialStore, "publish_kb",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("磁盘满了")))
+    p = tmp_path / "失败.md"
+    p.write_text("# 失败示例\n\n这条投喂在发布时注入异常。\n", encoding="utf-8")
+    r = service.ingest(str(p), config=cfg, log=lambda *_: None)
+    assert r["ok"] is False and r["error_kind"] == "io"
+    row = service.get_material(r["doc_id"], config=cfg)
+    assert row["status"] == "failed" and "磁盘满了" in (row["error"] or "")
+
+
+def test_批量投喂一条抛异常不中断其余(tmp_path, cfg, monkeypatch):
+    from agentmemhub.feed.store import MaterialStore
+    orig = MaterialStore.publish_kb
+    calls = {"n": 0}
+    def flaky(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("第一条发布失败")
+        return orig(self, *a, **k)
+    monkeypatch.setattr(MaterialStore, "publish_kb", flaky)
+    a, b = tmp_path / "一.md", tmp_path / "二.md"
+    a.write_text("# 第一份\n\n内容一。\n", encoding="utf-8")
+    b.write_text("# 第二份\n\n内容二。\n", encoding="utf-8")
+    r = service.ingest_batch(paths=[a, b], config=cfg, log=lambda *_: None)
+    assert r["failed"] == 1 and r["ok"] == 1
+    assert len(r["errors"]) == 1 and len(r["items"]) == 2
+
+
+def test_撤下后重投同文件会真正重新发布(tmp_path, cfg):
+    p, r = _add(tmp_path, cfg)
+    service.retract(r["doc_id"], config=cfg, log=lambda *_: None)
+    again = service.ingest(str(p), config=cfg, log=lambda *_: None)
+    assert again["ok"] and not again["skipped"], "retracted 不是幂等命中，必须重新发布"
+    assert service.get_material(r["doc_id"], config=cfg)["status"] == "published"
+
+
+def test_体检把中间态报出来(cfg):
+    p = cfg.root / "中途.md"
+    p.write_text("# 中途\n\n用于制造 received 状态。\n", encoding="utf-8")
+    r = service.ingest(str(p), config=cfg, log=lambda *_: None)
+    db = MaterialsDB(cfg.paths["db"])
+    try:
+        db.set_status(r["doc_id"], "received")
+    finally:
+        db.close()
+    assert "incomplete_ingest" in _kinds(run_lint(config=cfg, with_index=False))

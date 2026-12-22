@@ -1713,3 +1713,393 @@ def test_backfill_无实质内容跳过并计数(conn):
         " VALUES ('mcp_ddd', 'memory', 'mcp', '嗯', 1)")   # 无实质
     r = backfill_agent_memories(conn)
     assert r["skipped_substance"] == 1 and r["inserted"] == 0
+
+
+# ── 来源会话（source_session_id）：溯源标签，不参与分组 ─────────────────
+
+def test_source_session_id_列存在且可空(conn):
+    """来源会话是**独立列**，且允许 NULL（拿不到就留空，不猜）。"""
+    cols = {r[1]: r for r in conn.execute(
+        "PRAGMA table_info(distilled_memories)")}
+    assert "source_session_id" in cols
+    assert cols["source_session_id"][3] == 0        # notnull == 0
+
+
+def test_source_session_id_落库(conn):
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="来自某个会话的结论",
+                       source_session_id="dsh:session-abc")
+    row = conn.execute(
+        "SELECT conversation_id, source_session_id FROM distilled_memories"
+    ).fetchone()
+    # 关键：**conversation_id 仍是按日分桶**，没被真实会话顶掉 ——
+    # 一旦顶掉，直写记忆会重新挤回少数大桶，wiki L1 又要整批重编。
+    assert row[0].startswith("direct")
+    assert row[1] == "dsh:session-abc"
+
+
+def test_source_session_id_不传为NULL(conn):
+    """不传（或传空串）→ NULL，不是空字符串脏值。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="没有来源会话的结论")
+    save_direct_memory(conn, content="另一个没有来源的结论",
+                       source_session_id="")
+    vals = [r[0] for r in conn.execute(
+        "SELECT source_session_id FROM distilled_memories")]
+    assert vals == [None, None]
+
+
+def test_source_session_id_duplicate不覆盖首次来源(conn):
+    """重复写入不覆盖来源 —— 首次落库那一刻才是"它从哪来"的权威答案。"""
+    from agentmemhub.distill import save_direct_memory
+    assert save_direct_memory(conn, content="同一条结论",
+                              source_session_id="dsh:session-first") == "inserted"
+    assert save_direct_memory(conn, content="同一条结论",
+                              source_session_id="dsh:session-second") == "duplicate"
+    assert conn.execute(
+        "SELECT source_session_id FROM distilled_memories").fetchone()[0] \
+        == "dsh:session-first"
+
+
+def test_source_session_id_复活时补值且不抹旧值(conn):
+    """revived 用 COALESCE：本次有值就补上，没值保留旧的。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="会被归档的结论")
+    conn.execute("UPDATE distilled_memories SET status='merged'")
+    # 本次带了来源 → 补上
+    assert save_direct_memory(conn, content="会被归档的结论",
+                              source_session_id="dsh:session-later") == "revived"
+    assert conn.execute(
+        "SELECT source_session_id FROM distilled_memories").fetchone()[0] \
+        == "dsh:session-later"
+
+    conn.execute("UPDATE distilled_memories SET status='merged'")
+    # 本次没带来源 → 不能把已有值抹掉
+    assert save_direct_memory(conn, content="会被归档的结论") == "revived"
+    assert conn.execute(
+        "SELECT source_session_id FROM distilled_memories").fetchone()[0] \
+        == "dsh:session-later"
+
+
+def test_source_session_id_与来源记入审计日志(conn):
+    """`logs/memory.log` 是统计填充率与来源占比的**唯一**入口，字段名必须稳定。
+
+    填充率是这次改造的验收指标：如果 Skill 的"顺手才取"约定实际没生效，
+    只有靠这个字段才能发现（否则又是一次"以为做到了、其实没做"）。
+    """
+    from agentmemhub.distill import save_direct_memory
+    from agentmemhub.logs import read_memory_audit
+    save_direct_memory(
+        conn, content="审计字段验证：来源会话要进 memory.log",
+        source_session_id="dsh:session-audit",
+        audit_extra={"source_session_origin": "param"})
+    entries = read_memory_audit()
+    assert entries, "没写进 memory.log"
+    last = entries[-1]
+    assert last["source_session_id"] == "dsh:session-audit"
+    assert last["source_session_origin"] == "param"
+
+
+def test_审计日志_无来源时不写空字段(conn):
+    """来源留空时**不写该字段** —— 免得统计时把"没记"和"记了空"混为一谈。"""
+    from agentmemhub.distill import save_direct_memory
+    from agentmemhub.logs import read_memory_audit
+    save_direct_memory(conn, content="没有来源会话的审计字段验证")
+    entries = read_memory_audit()
+    assert entries
+    assert "source_session_id" not in entries[-1]
+
+
+# ── 项目桶（source_project）：决定 conversation_id，替代按日分桶 ──────
+
+def test_source_project_决定会话桶(conn):
+    """给了项目编码 → conversation_id 直接用它（wiki L1 的编译单位）。
+
+    这是「按项目分桶」的落点：同项目的记忆必须在同一个 L1 页里，否则相似内容
+    在编译时彼此看不见（实测 254 条 MCP 记忆里 159 条被判 similar 却无法合并）。
+    """
+    from agentmemhub.distill import save_direct_memory
+    KEY = "--D-work-AgentMemHub--"
+    save_direct_memory(conn, content="项目桶测试的结论", source_project=KEY)
+    assert conn.execute(
+        "SELECT conversation_id FROM distilled_memories").fetchone()[0] == KEY
+
+
+def test_conversation_id_优先于项目(conn):
+    """显式 conversation_id 优先级最高（调用方明确指定时不该被项目覆盖）。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="显式会话优先的结论",
+                       conversation_id="explicit-session",
+                       source_project="--D-some-project--")
+    assert conn.execute(
+        "SELECT conversation_id FROM distilled_memories").fetchone()[0] \
+        == "explicit-session"
+
+
+def test_没有项目时回退按日分桶(conn):
+    """拿不到项目（非 DSH 环境/推断失败）→ 回退按日分桶，写入不能失败。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="没有项目信息的结论")
+    cid = conn.execute(
+        "SELECT conversation_id FROM distilled_memories").fetchone()[0]
+    assert cid.startswith("direct")
+
+
+def test_项目桶不影响幂等去重(conn):
+    """换桶不改变「同内容只入一条」的语义（查重是跨桶的）。"""
+    from agentmemhub.distill import save_direct_memory
+    assert save_direct_memory(conn, content="跨桶幂等的结论",
+                              source_project="--D-a--") == "inserted"
+    assert save_direct_memory(conn, content="跨桶幂等的结论",
+                              source_project="--D-b--") == "duplicate"
+    assert conn.execute(
+        "SELECT COUNT(*) FROM distilled_memories").fetchone()[0] == 1
+
+
+def test_source_session_id_旧库迁移补列():
+    """已存在的旧库（建表时还没有这列）在 ensure 后应被补上，且旧数据不受影响。"""
+    import sqlite3 as _sqlite
+    old = _sqlite.connect(":memory:")
+    # 造一个"改造前"的表：没有 source_session_id
+    old.executescript("""
+        CREATE TABLE distilled_memories(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL, conversation_id TEXT NOT NULL,
+            slice_key TEXT, turn_key TEXT, type TEXT NOT NULL, topic TEXT,
+            content TEXT NOT NULL, confidence TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new', dedup_of INTEGER,
+            content_hash TEXT NOT NULL, prompt_ver INTEGER NOT NULL,
+            model TEXT, merged_from_json TEXT, created_at INTEGER NOT NULL,
+            UNIQUE(source, conversation_id, content_hash)
+        );
+        INSERT INTO distilled_memories
+            (source, conversation_id, type, content, confidence,
+             content_hash, prompt_ver, created_at)
+        VALUES ('mcp','direct','fact','老数据','medium','h_old',1,1);
+    """)
+    ensure_distill_schema(old)
+    cols = {r[1] for r in old.execute(
+        "PRAGMA table_info(distilled_memories)")}
+    assert "source_session_id" in cols
+    assert "expires_at" in cols              # 同一次 ensure 补两列
+    row = old.execute(
+        "SELECT content, source_session_id FROM distilled_memories").fetchone()
+    assert row == ("老数据", None)          # 旧行保留，新列为 NULL
+    old.close()
+
+
+# ══════════════════════════════════════════════════════════════════════
+# TTL 显式过期（P1b，设计见 docs/memory-lifecycle.md §15）
+#
+# 这些用例守的是**语义边界**，不是"能跑通"：默认路径（不传 ttl）必须与改造前
+# 完全一致，而"写 0"与"不写"必须等价 —— 这是最容易写成"立刻过期"的地方。
+# ══════════════════════════════════════════════════════════════════════
+
+def test_ttl_days_写入到期时刻(conn):
+    """传 7 → expires_at = created_at + 7 天（按天折算成 epoch 秒）。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="短期结论", created_at=1_700_000_000,
+                       ttl_days=7)
+    ts, exp = conn.execute(
+        "SELECT created_at, expires_at FROM distilled_memories").fetchone()
+    assert exp == ts + 7 * 86400
+
+
+def test_不传_ttl_落NULL(conn):
+    """默认（不传）必须是 NULL = 永不过期，不能落 0 也不能落当天。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="长期事实")
+    assert conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0] is None
+
+
+def test_ttl_days_零值等同永久(conn):
+    """显式写 0 与不写等价 —— 否则调用方用「0 = 关闭」表达会误伤全库。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="零值 TTL 的结论", ttl_days=0)
+    assert conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0] is None
+
+
+def test_ttl_days_字符串零等同永久(conn):
+    """MCP 的 JSON 参数可能是字符串 `"0"`。
+
+    `if ttl_days:` 对 `"0"` 为真，若直接拿去算会得到 `expires_at == created_at`
+    —— **立刻过期**。这是本能力最阴的一个坑（实测过）。
+    """
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="字符串零值的结论", ttl_days="0")
+    assert conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("bad", [-1, 3651, 99999])
+def test_ttl_days_越界拒绝(conn, bad):
+    """越界与负数**直接抛**，不静默降级 —— 静默会让「7 天」悄悄变「永久」。"""
+    from agentmemhub.distill import save_direct_memory
+    with pytest.raises(ValueError, match="ttl_days"):
+        save_direct_memory(conn, content="越界的结论", ttl_days=bad)
+    assert conn.execute(
+        "SELECT COUNT(*) FROM distilled_memories").fetchone()[0] == 0
+
+
+def test_ttl_days_非整数拒绝(conn):
+    from agentmemhub.distill import save_direct_memory
+    with pytest.raises(ValueError, match="ttl_days"):
+        save_direct_memory(conn, content="非法值的结论", ttl_days="七天")
+
+
+def test_复活时带_ttl_刷新到期(conn):
+    """同内容再写一次（归档复活）就像续期：新 ttl 覆盖旧到期时刻。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="可续期的结论", created_at=1_700_000_000,
+                       ttl_days=7)
+    conn.execute("UPDATE distilled_memories SET status='merged'")
+    assert save_direct_memory(conn, content="可续期的结论",
+                              created_at=1_700_086_400,
+                              ttl_days=1) == "revived"
+    assert conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0] \
+        == 1_700_086_400 + 86400
+
+
+def test_复活时不带_ttl_保留原到期(conn):
+    """一次缺参的写入**不能撤销**已有的过期声明。
+
+    否则「先写 7 天、后来某次不带 ttl 又写一遍」就变成永久有效 —— 而没人知道。
+    """
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content="保留到期声明的结论", created_at=1_700_000_000,
+                       ttl_days=7)
+    first = conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0]
+    conn.execute("UPDATE distilled_memories SET status='merged'")
+    assert save_direct_memory(conn, content="保留到期声明的结论",
+                              created_at=1_700_086_400) == "revived"
+    assert conn.execute(
+        "SELECT expires_at FROM distilled_memories").fetchone()[0] == first
+
+
+# ══════════════════════════════════════════════════════════════════════
+# TTL 退场（P1b-2）：到期只退出「召回投影 + wiki 编译输入」，账本一行不动
+#
+# 与 M1 衰减/M3 分层淘汰的区别：那两者**改分/归档**，TTL 是**到期**——
+# 语义完全不同，所以这一组用例的核心断言是「账本没动、只是投影没了」。
+# ══════════════════════════════════════════════════════════════════════
+
+def _now() -> int:
+    import time
+    return int(time.time())
+
+
+def _seed_ttl(conn, content: str, *, days: int, created_at: int) -> str:
+    """写一条带 TTL 的记忆，返回 `content_hash`（用于拼 `src_id`）。"""
+    from agentmemhub.distill import save_direct_memory
+    save_direct_memory(conn, content=content, ttl_days=days, created_at=created_at)
+    return conn.execute(
+        "SELECT content_hash FROM distilled_memories"
+        " ORDER BY id DESC LIMIT 1").fetchone()[0]
+
+
+def _proj(conn, h: str, text: str = "投影正文") -> None:
+    """按真实习惯造**双投影**：`dst_`（蒸馏路径）+ `mcp_`（Agent 直写路径）。"""
+    conn.executemany(
+        "INSERT INTO units (src_id, source, conversation_id, text, time)"
+        " VALUES (?,?,?,?,?)",
+        [("dst_" + h, "memory", "c", text, 1),
+         ("mcp_" + h, "memory", "mcp", text, 1)])
+
+
+def test_expire_units_删双投影但不动账本(conn):
+    from agentmemhub.distill import expire_units
+    _mk_units(conn)
+    h = _seed_ttl(conn, "会过期的结论", days=1, created_at=1_700_000_000)
+    _proj(conn, h)
+    r = expire_units(conn, now=1_700_000_000 + 2 * 86400)
+    assert r == {"expired": 1, "removed": 2}       # dst_ 与 mcp_ 都要删
+    assert conn.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 0
+    # 账本一行不动：到期 ≠ 删除（人工仍能查到它）
+    assert conn.execute(
+        "SELECT COUNT(*), MIN(status) FROM distilled_memories").fetchone() == (1, "new")
+
+
+def test_expire_units_未到期不动(conn):
+    from agentmemhub.distill import expire_units
+    _mk_units(conn)
+    h = _seed_ttl(conn, "还没到期的结论", days=7, created_at=1_700_000_000)
+    _proj(conn, h)
+    assert expire_units(conn, now=1_700_000_000 + 6 * 86400) == \
+        {"expired": 0, "removed": 0}
+    assert conn.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 2
+
+
+def test_expire_units_永久记忆永不清(conn):
+    """`expires_at` 为 NULL 的（绝大多数）在任何时刻都不该被清。
+
+    少写 `expires_at > 0` 就是把它们全判过期 —— 这是本能力最贵的一个手误。
+    """
+    from agentmemhub.distill import expire_units
+    _mk_units(conn)
+    h = _seed_ttl(conn, "永久结论", days=0, created_at=1_700_000_000)
+    _proj(conn, h)
+    assert expire_units(conn, now=1)["removed"] == 0
+    assert expire_units(conn, now=99_999_999_999)["removed"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM units").fetchone()[0] == 2
+
+
+def test_expire_units_幂等(conn):
+    from agentmemhub.distill import expire_units
+    _mk_units(conn)
+    h = _seed_ttl(conn, "过期结论", days=1, created_at=1_000_000)
+    _proj(conn, h)
+    assert expire_units(conn, now=1_000_000 + 86400 * 2)["removed"] == 2
+    assert expire_units(conn, now=1_000_000 + 86400 * 3)["removed"] == 0
+
+
+def test_pending_projection_跳过已过期(conn):
+    """过期条目不进待投影 —— 否则收割完下一轮又补回来，来回拉锯。"""
+    from agentmemhub.distill import _pending_projection
+    _mk_units(conn)
+    _seed_ttl(conn, "早已过期的结论", days=1, created_at=1_000_000)
+    _seed_ttl(conn, "还有效的结论", days=7, created_at=_now() - 86400)
+    todo = _pending_projection(conn)
+    assert [m["content"] for m in todo] == ["还有效的结论"]
+
+
+def _wiki_compile_module():
+    """`scripts/` 不在默认 sys.path 上（本文件其余用例都不碰脚本层）。"""
+    import sys
+    from pathlib import Path
+    p = str(Path(__file__).resolve().parents[1] / "scripts")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import wiki_compile
+    return wiki_compile
+
+
+def test_wiki_ignore_clause_排除已过期(conn):
+    """编译侧过滤（`scripts/wiki_compile`）。"""
+    wiki_compile = _wiki_compile_module()
+    _seed_ttl(conn, "过期的不进 wiki", days=1, created_at=1_000_000)
+    _seed_ttl(conn, "有效的不进 wiki", days=7, created_at=_now() - 86400)
+    clause = wiki_compile._wiki_ignore_clause(conn)
+    n = conn.execute("SELECT COUNT(*) FROM distilled_memories"
+                     " WHERE status IN ('new','similar')" + clause).fetchone()[0]
+    assert n == 1
+
+
+def test_snapshot_inputs_与编译侧同口径(conn):
+    """align 基线（`wiki_manifest`）与编译侧必须**同一个数**。
+
+    两处口径不一致时：基线把过期记忆算进去 → align 报"待更新"，真编译却读不到
+    → 永远修不完（软删那次事故就是这么来的）。
+    """
+    wiki_compile = _wiki_compile_module()
+    from agentmemhub import wiki_manifest
+    _seed_ttl(conn, "过期的不进 align", days=1, created_at=1_000_000)
+    _seed_ttl(conn, "有效的不进 align", days=7, created_at=_now() - 86400)
+    inputs, _sessions = wiki_manifest.snapshot_inputs(conn)
+    clause = wiki_compile._wiki_ignore_clause(conn)
+    n = conn.execute("SELECT COUNT(*) FROM distilled_memories"
+                     " WHERE status IN ('new','similar')" + clause).fetchone()[0]
+    assert len(inputs) == n == 1

@@ -109,7 +109,7 @@ _DOC_ID_TAIL_RE = re.compile(r"^(?:(?P<slug>.+)-)?(?P<doc>[0-9a-f]{8,64})$")
 
 #: 文件名里不能出现的字符：文件系统保留字符 + Obsidian 的 `[ ] # ^ |`
 #: （Obsidian 会把它们当链接/标签/别名语法，文件名里出现就无法 `[[链接]]`）
-_FILENAME_BAD = re.compile(r'[\\/:*?"<>|\[\]#^]')
+_FILENAME_BAD = re.compile(r'[\\/:*?"<>|\[\]#^\x00-\x1f\x7f]')
 
 
 def kb_slug(title: str, limit: int = 60) -> str:

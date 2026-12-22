@@ -3,7 +3,8 @@
 原则：所有路径/端口默认采用官方默认；用户可在配置文件里覆盖（优先最小化配置）。
 优先级（高 → 低）：
     1. 环境变量（临时覆盖，命名 AGENTMEMHUB_*）
-    2. 配置文件：AGENTMEMHUB_CONFIG 指定 > 项目根 agentmemhub.yaml > 数据目录 config.yaml
+    2. 配置文件：AGENTMEMHUB_CONFIG 指定 > AGENTMEMHUB_CONFIG_DIR 目录 >
+       项目根 agentmemhub.yaml > 数据目录 config.yaml
     3. 内置默认值
 
 配置文件为标准 YAML（见项目根 agentmemhub.yaml.example）。所有相对路径
@@ -174,7 +175,7 @@ DEFAULT_LLM_BATCH = {
 #: 为什么值得单独配：快照是**不可重建产物**的最后一道后悔药——wiki 页面重编要
 #: 花钱花时间且结果会漂移，unit_values 里的反馈演化值更是完全无法重建。保留份数
 #: 是"磁盘 vs 安全感"的权衡：一份约 190 MB（索引库 176 MB + 两级 wiki 产物 5 MB），
-#: 默认 **10 份约 1.8 GB**。磁盘紧就调小，想留更长历史就调大——不必改代码。
+#: 默认 **5 份约 0.95 GB**。磁盘紧就调小，想留更长历史就调大——不必改代码。
 #:
 #: 实测：整份 gzip 能压到 **67%**（176 MB → 119 MB，6.5 秒），10 份省约 0.5 GB。
 #: 但快照的价值在"出事时能立刻恢复"，**可读、可直接打开**比省这点空间更重要
@@ -282,6 +283,106 @@ DEFAULT_FEED = {
 }
 
 
+#: 采集链路总开关（`ingest` 段）。
+#:
+#: **默认关闭**（2026-12 起）。本项目的定位已收敛为「记忆存储 + 召回 + wiki」
+#: （MCP 直写为主），"导入其他 Agent 的历史会话"降为**可选项**。关掉之后：
+#:   · `sync` / `ingest` 打印说明并 **退出 0** —— 未启用是配置选择，不是失败，
+#:     当成错误码会让 cron / 巡检误报（这正是「命令行成败靠退出码」的反面用法）；
+#:   · 采集库可以整目录不存在：`store.Store` 首次访问自动建空库，
+#:     面板的会话页与 `/api/bootstrap` 在空库上返回空列表、不会 500；
+#:   · **wiki 完全不受影响** —— 它只读 `distilled_memories`（MCP 直写的记忆就在
+#:     那里），所以 L1 的编译单位天然是「项目桶」（`conversation_id` = 项目编码）。
+#:
+#: 想恢复旧行为：`enabled: true` 即可（CLI 每次是新进程，改完下条命令就生效，
+#: 不需要重启任何东西 —— 所以**不必**再单独加一个 `--force` 参数）。
+DEFAULT_INGEST = {
+    "enabled": False,
+}
+
+
+#: 可编辑配置键的元数据：`path -> {type, enum?, enum_from?, min?, max?,
+#: readonly?, restart_required, desc}`。
+#:
+#: **未登记的键默认只读** —— 面板的写入口（`PUT /api/config`）只认这里的键。
+#: 这条默认既是防拼错、也是防写坏：`agentmemhub.yaml` 里有 200 多个叶子键，
+#: 绝大多数一旦写错（类型、范围、路径）会表现为"配了不生效"甚至跑错库，
+#: 而它们从来没有被任何人从面板改过。
+#:
+#: 登记原则（照批准的计划）：
+#: - 只登记**确实可编辑**的键；`data_dir` / `db_path` / `api_key` 这类
+#:   改了就换库或泄密的，登记为 `readonly=True`（登记是为了把"为什么不能改"
+#:   写在界面上，而不是留一个沉默的锁）。
+#: - `restart_required` 是**诚实值**：面板进程自己能 `config.reset()` 即时生效，
+#:   但 MCP 服务端、CLI、wiki 批次都是别的进程，必须重启才读新值。
+#: - `enum_from` 指向另一个配置路径（如 `rag.models`）的动态取值，用于
+#:   "可选值是配置本身定义的"那类键。
+_CONFIG_META: dict[str, dict[str, Any]] = {
+    # ---- 可编辑 ----
+    "ingest.enabled": {
+        "type": "bool", "restart_required": True,
+        "desc": "采集其他 Agent 会话的总开关。关闭时 `sync` / `ingest` 打印说明并退出 0；"
+                "MCP 直写与 wiki 编译**不受影响**（v4.0 起 Agent 直写是主路径）。",
+    },
+    "web.port": {
+        "type": "int", "min": 1024, "max": 65535, "restart_required": True,
+        "desc": "面板端口。被 AGENTMEMHUB_PORT 覆盖时改这里不生效。",
+    },
+    "llm.endpoint": {
+        "type": "str", "restart_required": True,
+        "desc": "顶层 LLM 接入点；蒸馏、批量评分、wiki 两级都继承它。",
+    },
+    "llm.model": {
+        "type": "str", "restart_required": True,
+        "desc": "顶层模型名。子段（distillation.llm / wiki.l2.llm）留空即继承它。",
+    },
+    "distillation.enabled": {
+        "type": "bool", "restart_required": True,
+        "desc": "记忆蒸馏总开关。关闭后只保留 MCP 直写的记忆，不再从会话归纳。",
+    },
+    "wiki.enabled": {
+        "type": "bool", "restart_required": True,
+        "desc": "wiki 自动编译的总开关（`--force` 可绕过；`wiki.update.enabled` 只管触发器）。",
+    },
+    "logs.rotate.max_mb": {
+        "type": "float", "min": 0, "restart_required": True,
+        "desc": "超过多少 MB 滚动日志（0 = 不启用大小规则）。优先级高于 `daily`。",
+    },
+    # ---- 危险：只读 ----
+    "llm.api_key": {
+        "type": "str", "readonly": True,
+        "desc": "密钥一律只读。请改 agentmemhub.yaml 或设 AGENTMEMHUB_LLM_API_KEY；"
+                "面板不回显、不落盘。",
+    },
+    "data_dir": {
+        "type": "str", "readonly": True,
+        "desc": "数据根目录（库 / 水位 / 评分状态）。改了等于换一套数据，只读。",
+    },
+    "db_path": {
+        "type": "str", "readonly": True,
+        "desc": "索引库路径。改了等于换库，只读。",
+    },
+}
+
+
+def config_meta(path: str) -> dict[str, Any]:
+    """取某个键的元数据；**未登记即只读**（`readonly=True`，无 desc）。"""
+    m = _CONFIG_META.get(path)
+    if m is None:
+        return {"path": path, "readonly": True, "type": "str",
+                "restart_required": True,
+                "desc": "该键未登记为可编辑（未登记默认只读）。"}
+    # `readonly: False` 显式给出：前端要区分「可编辑」与「元数据缺失」，
+    # 靠 `not m.get("readonly")` 判会被"字段根本没有"混过去。
+    return {"path": path, "readonly": False, "type": "str",
+            "restart_required": True, **m}
+
+
+def editable_keys() -> dict[str, dict[str, Any]]:
+    """可编辑键清单 `{path: meta}` —— 供 `GET /api/config/schema` 与面板渲染。"""
+    return {p: config_meta(p) for p in _CONFIG_META}
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     """深合并（嵌套 dict 递归合并，其余类型直接覆盖）。"""
     out = dict(base)
@@ -309,8 +410,15 @@ class Config:
         cfg_path = path
         if cfg_path is None:
             named = self._env.get("AGENTMEMHUB_CONFIG", "").strip()
+            cdir = self._env.get("AGENTMEMHUB_CONFIG_DIR", "").strip()
             if named:
                 cfg_path = Path(named).expanduser()
+            elif cdir:
+                # 显式指定了配置目录：**只**在这下面找，找不到就用内置默认。
+                # 绝不回落到项目根 —— 本仓的 agentmemhub.yaml 里是生产路径，
+                # 一回落，隔离轨道（`database_slim` / `logs_slim`）就会悄悄
+                # 读写生产库，"隔离"反而成了最危险的那种沉默。
+                cfg_path = Path(cdir).expanduser() / "agentmemhub.yaml"
             else:
                 for cand in (PROJECT_ROOT / "agentmemhub.yaml",
                              PROJECT_ROOT / "database" / "config.yaml",
@@ -536,6 +644,23 @@ class Config:
                                        or DEFAULT_FEED["store_dir"])),
             "kb": self._resolve(str(f.get("kb_dir") or DEFAULT_FEED["kb_dir"])),
         }
+
+    # -- 采集链路（可选） --------------------------------------------------
+
+    @property
+    def ingest(self) -> dict[str, Any]:
+        """采集链路配置（已合并默认值）：目前只有总开关 `enabled`。
+
+        消费点只有一处 —— `cli.run_sync` / `cli.run_ingest` 开头的总闸。
+        **刻意不预留别的子键**：能力没做就先写开关，是本项目踩过四次的坑
+        （`feed` 段那四个假开关的教训见 `DEFAULT_FEED` 的注）。
+        """
+        return _deep_merge(DEFAULT_INGEST, self._get("ingest", {}) or {})
+
+    @property
+    def ingest_enabled(self) -> bool:
+        """采集总闸（给调用点用的便捷读法）。"""
+        return bool(self.ingest.get("enabled"))
 
     # -- 内部 -------------------------------------------------------------
 

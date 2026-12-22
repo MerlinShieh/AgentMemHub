@@ -64,6 +64,28 @@ def load_state(data_dir: Path) -> dict[str, Any]:
         _quarantine(state_path(data_dir), e)
         return st
     if not isinstance(raw, dict):
+        _quarantine(state_path(data_dir), ValueError("顶层不是对象"))
+        return st
+    li0, dl0 = raw.get("last_ingest"), raw.get("delta")
+    bad = ""
+    if "updated_at" in raw and not isinstance(raw["updated_at"], (int, float)):
+        bad = "updated_at 不是数字"
+    elif li0 is not None and (not isinstance(li0, dict)
+                              or not isinstance(li0.get("ts", 0.0), (int, float))
+                              or not isinstance(li0.get("sources", {}), dict)):
+        bad = "last_ingest 结构/字段类型错误"
+    elif dl0 is not None and (not isinstance(dl0, dict)
+                              or not isinstance(dl0.get("ingest_ts", 0.0), (int, float))
+                              or not isinstance(dl0.get("conversations", []), list)):
+        bad = "delta 结构/字段类型错误"
+    elif "pending_score" in raw and not isinstance(raw["pending_score"], list):
+        bad = "pending_score 不是数组"
+    elif "consumed" in raw and not isinstance(raw["consumed"], dict):
+        bad = "consumed 不是对象"
+    if bad:
+        # 合法 JSON 但结构不对同样会炸后续 setdefault / float；按损坏隔离，
+        # 不静默清掉原件。
+        _quarantine(state_path(data_dir), ValueError(bad))
         return st
     for key in ("updated_at", "last_ingest", "delta", "pending_score", "consumed"):
         v = raw.get(key)

@@ -105,7 +105,8 @@ class OnnxEmbedder(Embedder):
             raise ValueError(
                 f"模型 {self.spec.id} 注册表声明 dim={self.spec.dim}，"
                 f"实测输出 dim={actual}（config.hidden_size={self._model_file_dim}）。"
-                f"模型切换后须同步更新 models.json，禁止静默截断。"
+                f"模型切换后须同步更新 agentmemhub.yaml 里 rag.models 的 dim，"
+                f"禁止静默截断。"
             )
         self._dim_checked = True
         self.log.info("embedder dim verified model=%s dim=%d", self.spec.id, actual)

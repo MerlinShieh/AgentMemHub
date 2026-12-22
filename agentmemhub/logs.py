@@ -65,6 +65,15 @@ SANDBOX_ENV = "AGENTMEMHUB_TEST_SANDBOX"
 #: 沙箱下日志目录的落点（由 `tests/conftest.py` 的 session 夹具置位）。
 SANDBOX_LOG_DIR_ENV = "AGENTMEMHUB_TEST_LOG_DIR"
 
+#: **生产环境**的日志根目录覆盖：多实例 / 隔离运行时用（例如瘦身重构并存的那套
+#: 用 `logs_slim`）。与上面两个沙箱变量**不同** —— 它不限沙箱、任何进程都认。
+#:
+#: 为什么需要它：`wiki_trigger_state.json` 也落在日志目录下
+#: （`wiki_triggers.state_path()`）。同一台机器上并存两套数据时，若共用 `logs/`，
+#: 两套会互相看到对方的触发标记，从而误判"已是最新"而不编译。日志混在一起只是
+#: 排查干扰，触发标记串台却是**静默的功能失效**。
+LOG_DIR_ENV = "AGENTMEMHUB_LOG_DIR"
+
 
 def caller_site(depth: int = 2) -> tuple[str, int]:
     """取调用点的 `(模块名, 行号)`。
@@ -132,20 +141,40 @@ def sandbox_log_dir() -> Path | None:
     return None
 
 
-def log_dir() -> Path:
-    """统一日志根目录：<程序根>/logs（跟随程序所在目录，不占系统盘数据目录）。
+def resolve_log_dir() -> Path:
+    """日志根目录的**纯计算**部分（不含任何 patch/替身，供测试直调）。
 
-    **测试沙箱**下改走 `AGENTMEMHUB_TEST_LOG_DIR`：`conftest` 的 `audit_dir`
-    夹具只对**当前测试**生效（monkeypatch），而活过测试的线程/子进程拿不到它
-    —— 实测生产 `logs/wiki.log` 里混进了 140 条测试错误，它们正是被沙箱熔断
+    为什么单拉出来：`tests/conftest.py` 的 `audit_dir` 夹具是 **autouse**，会把
+    `logs.log_dir` 整个换成 `lambda: tmp/logs` —— 测试里根本调不到真实实现。
+    要验的恰恰是"没有替身时环境变量认不认"，于是把判定搬到这里（与
+    `sandbox_log_dir()` 同一先例）。
+
+    **测试沙箱**下改走 `AGENTMEMHUB_TEST_LOG_DIR`：`audit_dir` 夹具只对**当前
+    测试**生效（monkeypatch），而活过测试的线程/子进程拿不到它 —— 实测生产
+    `logs/wiki.log` 里混进了 140 条测试错误，它们正是被沙箱熔断
     （`wiki_triggers` 的产物闸）拦下后、回头写日志留痕的那批。
     环境变量是**进程级**的、会被子进程继承，与那道熔断同源，逃逸路径也躲不开。
+
+    **生产环境**下认 `AGENTMEMHUB_LOG_DIR`（见该常量说明）：多实例并存时用它把
+    日志与 `wiki_trigger_state.json` 一起挪走。沙箱变量**优先**，避免测试跑到
+    外部指定的目录里。
     """
     override = sandbox_log_dir()
     if override is not None:
         return override
+    env_dir = os.environ.get(LOG_DIR_ENV) or ""
+    if env_dir:
+        return Path(env_dir)
     from agentmemhub.config import PROJECT_ROOT
     return PROJECT_ROOT / "logs"
+
+
+def log_dir() -> Path:
+    """统一日志根目录：<程序根>/logs（跟随程序所在目录，不占系统盘数据目录）。
+
+    判定规则见 `resolve_log_dir()`；本函数是唯一入口，测试可整体 patch 它。
+    """
+    return resolve_log_dir()
 
 
 def _web_file() -> Path:
@@ -577,6 +606,16 @@ def _memory_msg(e: dict) -> str:
             bits.append("%s=%s" % (k, e[k]))
     if e.get("query"):
         bits.append("q=%s" % str(e["query"])[:80])
+    # 生命周期事件（M3）：批量目标与操作者。不列出来的话，`memory-log`
+    # 里只会剩一个光秃秃的 `lifecycle_archive`，排查时看不出动了哪些记忆。
+    ids = e.get("unit_ids") or []
+    if ids:
+        head = ",".join(str(i) for i in list(ids)[:5])
+        bits.append("ids=%s%s" % (head, "…" if len(ids) > 5 else ""))
+    if e.get("conflict_id") is not None:
+        bits.append("conflict=#%s" % e["conflict_id"])
+    if e.get("by"):
+        bits.append("by=%s" % e["by"])
     return " ".join(bits)
 
 
@@ -599,6 +638,53 @@ def audit_memory(entry: dict) -> None:
 def read_memory_audit(path: "Path | None" = None, limit: int = 0) -> list[dict]:
     """读取记忆操作事实流（坏行跳过；path 默认 `logs/memory.log`，也接受日志目录）。"""
     return _read_jsonl(path, "memory.log", limit)
+
+
+# ---------------------------------------------------------------------------
+# 配置写回事件：web.log / cli.log（配置是**全局副作用**，必须留痕）
+# ---------------------------------------------------------------------------
+
+def _config_msg(e: dict) -> str:
+    """把一次配置写回渲染成单行摘要：哪个键、从什么到什么、落在哪个文件。"""
+    bits = [str(e.get("event") or "config_change")]
+    if e.get("path"):
+        bits.append(str(e["path"]))
+    if e.get("old_raw") is not None or e.get("new_raw") is not None:
+        bits.append("%s -> %s" % (e.get("old_raw"), e.get("new_raw")))
+    if e.get("file"):
+        bits.append("file=%s" % e["file"])
+    if e.get("backup"):
+        bits.append("bak=%s" % e["backup"])
+    if e.get("config_env"):
+        bits.append("env=%s" % e["config_env"])
+    if e.get("error"):
+        bits.append("error=%s" % e["error"])
+    return " ".join(bits)
+
+
+def audit_config(entry: dict, *, dest: str = "web", depth: int = 3) -> None:
+    """追加一条**配置写回**事实（JSONL，带标准头 ts/level/module/line/msg）。
+
+    为什么必须留痕：面板没有鉴权，而写回能改端口 / 数据目录 / LLM 端点这类
+    "下次启动才生效"的键；`.bak` 每次覆盖只留一份，事后无法回答"谁在什么时候
+    把哪个键从什么改成了什么"。`dest="web"` 进 `logs/web.log`（面板操作），
+    `dest="cli"` 进 `logs/cli.log`（脚本操作）。
+
+    `depth` 同 `standardize`：经 `config_write._audit` 这类**中间层**调用时
+    要给 4，否则标准头里的行号会落在中间层（对排查没意义）。
+
+    写失败一律静默：审计是旁路，绝不能因为它让写回本身失败。
+    """
+    e = standardize(entry, msg=entry.get("msg") or _config_msg(entry),
+                    level=_level_of(entry, error_events=(
+                        "config_change_rejected", "config_change_failed")),
+                    depth=depth)
+    if dest == "cli":
+        target, name = (lambda: log_dir() / "cli.log"), "cli"
+    else:
+        target, name = _web_file, "web"
+    _append_line(target, json.dumps(e, ensure_ascii=False, default=str) + "\n",
+                 name=name)
 
 
 # ---------------------------------------------------------------------------

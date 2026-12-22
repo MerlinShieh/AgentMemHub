@@ -139,3 +139,78 @@ def test_恢复最旧快照时不被保护快照挤掉(env, monkeypatch):
     res = snapshot.restore(oldest["id"])
     assert res["restored"], "正在恢复的快照被 prune 掉了（restored 为空）"
     assert (l1 / "a__s1.md").read_text(encoding="utf-8") == "旧内容"
+
+
+def test_恢复使用在线备份_已有连接仍看到一致的恢复结果(env):
+    """另一个连接还开着时不能删文件覆盖：走 SQLite backup，它应看到新版。"""
+    _, idx, _, _ = env
+    r = snapshot.create(reason="在线恢复")
+    c = sqlite3.connect(idx, timeout=15)
+    try:
+        c.execute("SELECT content FROM distilled_memories").fetchone()
+        # 用同一个已打开的连接看到旧内容；恢复后这个连接不能读到混合页。
+        conn2 = sqlite3.connect(idx)
+        conn2.execute("UPDATE distilled_memories SET content='坏值'")
+        conn2.commit()
+        conn2.close()
+        res = snapshot.restore(r["id"], db_only=True)
+        assert "session_rag.db" in res["restored"]
+        assert c.execute("SELECT content FROM distilled_memories").fetchone()[0] == "原始内容"
+    finally:
+        c.close()
+
+
+def test_互斥标志与缺件在动手前被拒(env):
+    _, idx, l1, l2 = env
+    r = snapshot.create(reason="完整")
+    before = snapshot.list_snapshots()
+    with pytest.raises(ValueError, match="互斥"):
+        snapshot.restore(r["id"], wiki_only=True, db_only=True)
+    # 手动删掉备份里的 wiki 部件：整库回滚必须拒绝，且不新建保护快照。
+    import shutil
+    shutil.rmtree(snapshot.backups_dir() / r["id"] / "wiki_l1")
+    shutil.rmtree(snapshot.backups_dir() / r["id"] / "wiki_l2")
+    with pytest.raises(ValueError, match="缺少 wiki"):
+        snapshot.restore(r["id"])
+    assert [s["id"] for s in snapshot.list_snapshots()] == [s["id"] for s in before]
+
+
+def test_wiki换名失败会回滚已恢复的DB_原本无库时恢复为无库(env, monkeypatch):
+    _, idx, _, _ = env
+    r = snapshot.create(reason="回滚边界")
+    idx.unlink()                              # 恢复前 live DB 本来不存在
+    monkeypatch.setattr(snapshot, "_swap_wiki_dirs",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("换名失败")))
+    with pytest.raises(RuntimeError, match="wiki 产物恢复失败"):
+        snapshot.restore(r["id"])
+    assert not idx.exists(), "失败后不能留下快照库作为半成品"
+
+
+def test_快照有wiki但当前没配输出目录时拒绝而非只恢复DB报成功(env, monkeypatch):
+    _, idx, _, _ = env
+    r = snapshot.create(reason="目标缺失")
+    monkeypatch.setattr(snapshot, "_wiki_dirs", lambda: (None, None))
+    with pytest.raises(ValueError, match="未配置"):
+        snapshot.restore(r["id"])
+    # 前置校验在任何写入前失败：DB 尚未被恢复
+    conn = sqlite3.connect(idx)
+    try:
+        assert conn.execute("SELECT content FROM distilled_memories").fetchone()[0] == "原始内容"
+    finally:
+        conn.close()
+
+
+def test_暂存拷贝中途失败不会遗留restore_new目录(tmp_path, monkeypatch):
+    bak = tmp_path / "bak"
+    bak.mkdir()
+    (bak / "a.md").write_text("x", encoding="utf-8")
+    dest = tmp_path / "out" / "wiki_l1"
+    def partial(src, dst):
+        from pathlib import Path
+        Path(dst).mkdir(parents=True)
+        (Path(dst) / "half").write_text("x", encoding="utf-8")
+        raise OSError("拷贝中途失败")
+    monkeypatch.setattr(snapshot.shutil, "copytree", partial)
+    with pytest.raises(OSError, match="拷贝中途失败"):
+        snapshot._swap_wiki_dirs([(bak, dest)])
+    assert not list((tmp_path / "out").glob(".restore-new-*"))

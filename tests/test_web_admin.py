@@ -40,7 +40,7 @@ def _client() -> TestClient:
     }], signature="t")
     s.close()
     from agentmemhub.web.app import create_app
-    return TestClient(create_app(tmp))
+    return TestClient(create_app(tmp), base_url="http://127.0.0.1:8086")
 
 
 def _wait_done(client: TestClient, timeout: float = 5.0) -> dict:
@@ -79,7 +79,44 @@ def test_admin_ingest_source_param_passthrough():
         assert r.status_code == 200
         _wait_done(c)
         args, kwargs = ri.call_args
-        assert args[0] == ["zcode"] and kwargs == {"signature": ""}
+        assert args[0] == ["zcode"] and kwargs == {"signature": "", "full": False}
+
+
+def test_admin_ingest_sources_and_full_passthrough():
+    """2026-12-15：多选来源（sources=逗号分隔）+ 整源重扫（full=true）→ run_ingest 原样收到。"""
+    c = _client()
+    with mock.patch("agentmemhub.cli.run_ingest") as ri:
+        r = c.post("/api/admin/ingest?sources=zcode,opencode&full=true")
+        assert r.status_code == 200
+        _wait_done(c)
+        args, kwargs = ri.call_args
+        assert args[0] == ["zcode", "opencode"]
+        assert kwargs == {"signature": "", "full": True}
+
+
+def test_admin_ingest_unknown_source_400():
+    c = _client()
+    with mock.patch("agentmemhub.cli.run_ingest") as ri:
+        r = c.post("/api/admin/ingest?sources=no-such-agent")
+        assert r.status_code == 400 and "未知的 Agent 来源" in r.json()["detail"]
+        ri.assert_not_called()
+
+
+def test_admin_overview_has_four_sections():
+    """记忆操作四子页的只读概览：ingest/clean/distill/push 四段都在，入库计数取自采集库。"""
+    c = _client()
+    with mock.patch("agentmemhub.adapters.all_adapters", return_value=[]):
+        r = c.get("/api/admin/overview")
+    assert r.status_code == 200
+    d = r.json()
+    for k in ("ingest", "clean", "distill", "push"):
+        assert k in d, f"overview 缺段 {k}"
+    assert d["ingest"]["enabled"] in (True, False)
+    assert d["ingest"]["total"] == 0 and d["ingest"]["sources"] == []
+    # 刚建的库里只有一条 user 消息 → 系统注入事件为 0
+    assert d["clean"]["total"] == 0
+    assert "memories" in d["distill"] and "units" in d["push"]
+    assert "engineOnline" in d["push"] and "lastTs" in d["push"]
 
 
 def test_admin_ingest_busy_conflict_409():

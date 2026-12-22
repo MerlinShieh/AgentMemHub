@@ -68,7 +68,8 @@ def _rag_dispatch(method: str, path: str, body: Optional[dict]) -> dict:
     if route == "/api/v1/memory/search" and method == "POST":
         return rag_bridge.search(str(body.get("agent", "")),
                                  str(body.get("query", "")),
-                                 origin=str(body.get("origin", "")))
+                                 origin=str(body.get("origin", "")),
+                                 k=int(body.get("topK") or 20))
     if route == "/api/v1/overview" and method == "GET":
         return rag_bridge.overview()
     if route == "/api/v1/traces" and method == "GET":

@@ -306,6 +306,20 @@ def _channel_pushplus(*, level: str, category: str, title: str, body: str,
 register_channel("pushplus", _channel_pushplus)
 
 
+#: 推送渠道的**失败熔断**（与测试沙箱熔断是两回事）：连续真实失败 N 次后，
+#: 冷却期内直接跳过、不再打网络 —— Pushplus 挂了不该让每次通知都等一次超时。
+#: `skipped`（没开 / 没 token / 测试沙箱）**不算失败**；一次成功就清零。
+_PUSH_FAILURE_THRESHOLD = 3
+_PUSH_COOLDOWN_S = 600.0
+#: {通道名: {"failures": int, "open_until": float}}
+_PUSH_STATE: dict[str, dict[str, float]] = {}
+
+
+def _reset_push_circuit() -> None:
+    """清空渠道熔断状态（测试隔离用；运维重启进程也会自然清空）。"""
+    _PUSH_STATE.clear()
+
+
 def push(level: str, category: str, title: str, body: str = "", *,
          meta: Optional[dict[str, Any]] = None,
          channel: str = "") -> dict[str, dict[str, Any]]:
@@ -317,6 +331,10 @@ def push(level: str, category: str, title: str, body: str = "", *,
 
     **去重不在这里**：统一放在 `notify()` 那层（见 `dedup_window_s()`），
     否则"落库被去重、推送却漏网"会在两处各算一套。
+
+    **失败熔断**：每个渠道连续失败 `_PUSH_FAILURE_THRESHOLD` 次后，冷却
+    `_PUSH_COOLDOWN_S` 秒内直接返回 `{"ok": False, "skipped": "circuit_open"}`，
+    不再调用通道（也因此不再等网络超时）。一次成功即清零；冷却到期允许再试。
     """
     cfg_all = _notify_cfg()
     names = [str(channel).strip().lower()] if channel else channels()
@@ -326,19 +344,36 @@ def push(level: str, category: str, title: str, body: str = "", *,
         if fn is None:
             out[name] = {"ok": False, "skipped": "unknown_channel"}
             continue
-        try:
-            res = fn(level=level, category=category, title=title, body=body,
-                     meta=dict(meta or {}), cfg=dict(cfg_all.get(name) or {})) or {}
-        except Exception as e:              # noqa: BLE001 —— 一个通道炸了不能牵连其它
-            res = {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
-        try:
-            out[name] = dict(res)
-        except (TypeError, ValueError):
-            # 通道返回了非 mapping（list/str/None）：原先这行在 try 之外，
-            # 一抛就把整个 push() 带崩，调用方再兜住 ⇒ **该通道与后续通道
-            # 都没有审计**，排查时只看得到"推送没成功"却找不到原因
-            out[name] = {"ok": False,
-                         "error": "渠道返回值不是 mapping：%s" % type(res).__name__}
+        st = _PUSH_STATE.setdefault(name, {"failures": 0.0, "open_until": 0.0})
+        if st["open_until"] > time.time():
+            res: Any = {"ok": False, "skipped": "circuit_open"}
+        else:
+            if st["open_until"]:
+                # 冷却到期：半开试探一次（成功后清零；再失败重新计数）。
+                st["open_until"] = 0.0
+                st["failures"] = 0.0
+            try:
+                res = fn(level=level, category=category, title=title, body=body,
+                         meta=dict(meta or {}), cfg=dict(cfg_all.get(name) or {})) or {}
+            except Exception as e:              # noqa: BLE001 —— 一个通道炸了不能牵连其它
+                res = {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+            try:
+                res = dict(res)
+            except (TypeError, ValueError):
+                # 通道返回了非 mapping（list/str/None）：原先这行在 try 之外，
+                # 一抛就把整个 push() 带崩，调用方再兜住 ⇒ **该通道与后续通道
+                # 都没有审计**，排查时只看得到"推送没成功"却找不到原因
+                res = {"ok": False,
+                       "error": "渠道返回值不是 mapping：%s" % type(res).__name__}
+            if res.get("ok"):
+                st["failures"] = 0.0
+                st["open_until"] = 0.0
+            elif not res.get("skipped"):
+                st["failures"] += 1
+                if st["failures"] >= _PUSH_FAILURE_THRESHOLD and not st["open_until"]:
+                    st["open_until"] = time.time() + _PUSH_COOLDOWN_S
+                    res["circuit_open"] = True
+        out[name] = res
         # **一个通道一条审计**：排查"哪个渠道没出去、为什么"必须分得开。
         try:
             from agentmemhub.logs import audit_notify

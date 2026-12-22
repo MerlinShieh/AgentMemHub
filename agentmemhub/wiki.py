@@ -128,8 +128,7 @@ def retry_failed(*, stage: str, out_dir: Path | str, src: str = "",
             return {"stage": "l1", "retried": 0,
                     "message": "没有待重跑的第一级失败项"}
         if not db:
-            from agentmemhub.rag.config import load_settings
-            db = str(load_settings().index_db)
+            db = _default_db()
         results = wiki_compile.compile_all(
             Path(db), out, workers=workers, resume=False,
             only=only, failures=log)
@@ -214,8 +213,8 @@ def collect_refs(root: Path | str) -> dict[str, set[int]]:
 
 
 def _default_db() -> str:
-    from agentmemhub.rag.config import load_settings
-    return str(load_settings().index_db)
+    from agentmemhub.paths import index_db
+    return str(index_db())
 
 
 #: 两级 manifest 的时间差超过这个秒数就算"不同步"。
@@ -411,15 +410,21 @@ def align(out_dir: Path | str = "", stage: str = "", db: str = "",
 # ---------------------------------------------------------------------------
 
 def _delete_empty_session_outputs(l1_dir: Path, sessions: set, db: str) -> list[str]:
-    """输入已清空的会话，其 L1 产物文件要删掉（重编流程不会再碰到它们）。"""
+    """输入已清空的会话，其 L1 产物文件要删掉（重编流程不会再碰到它们）。
+
+    "清空"的判据必须与**编译输入**一致（都排除 `wiki_ignore_at`）：否则一条
+    记忆被软删/归档后，这里仍数到它 → 会话被判成非空 → 旧页面留着不删。
+    """
     conn = sqlite3.connect("file:%s?mode=ro" % Path(db).as_posix(), uri=True)
     removed: list[str] = []
     try:
         import wiki_compile
+        ignore = wiki_compile._wiki_ignore_clause(conn)
         for s, c in sessions:
             n = conn.execute(
                 "SELECT COUNT(*) FROM distilled_memories"
-                " WHERE source=? AND conversation_id=? AND status IN ('new','similar')",
+                " WHERE source=? AND conversation_id=? AND status IN ('new','similar')"
+                + ignore,
                 (s, c)).fetchone()[0]
             if n == 0:
                 stem = wiki_compile._out_stem(s, c)
@@ -700,6 +705,8 @@ def _offline_advance(*, l1: Path, l2: Path, db: str, runner, client,
             link_check = _verify_links(l2)
         except Exception as e:              # noqa: BLE001 —— 产物已写，验收失败不该回滚
             fix = {"error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+            _audit({"event": "linkfix_error", "ok": False,
+                    "error": fix["error"], "mode": "offline"})
         # `since=job.submitted_at`：**批次提交时刻** —— 晚于它新增的记忆没有被这次
         # 编译覆盖，绝不能进基线（否则被静默掩盖，见 `_rebuild_l2_manifest`）。
         mf2 = _rebuild_l2_manifest(l2, db, src_dir=str(l1),
@@ -780,7 +787,45 @@ def _offline_advance(*, l1: Path, l2: Path, db: str, runner, client,
                                   for w in waiting)]}
 
 
-def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
+def _resolve_dirty(a1: dict, a2: dict, *, full: bool) -> tuple[set, set, str]:
+    """从两级 align 结果算出本轮要动的会话 / 受影响的 L1 文件。
+
+    返回 `(dirty_sessions, l2_stale_touched, early_msg)`；`early_msg` 非空即
+    可早退（没有可定位的变化）。
+
+    **为什么需要 `l2_stale_touched`**（2026-11-07 实测场景）：触发器跑完了 L1
+    （18 会话 147 页），但那一轮的 L2 只重编了 16/18 个域；此后人工跑 `update`
+    会因 L1 无脏会话而**直接早退**，落后的 L2 永远推不动。此时 L2 的 align
+    仍会报脏（removed/added），从它反推受影响的 L1 文件名即可定位脏域。
+    """
+    import wiki_compile
+
+    # ⚠️ 优先用**未截断**的清单（2026-12-08 修）：`dirty_sessions` 被
+    # `_LIST_CAP=200` 截断，只适合展示；拿它当工作清单时，第 201 个起的脏会话
+    # 会被漏编，而收尾的 `build_manifest` 是全库快照 ⇒ 它们被记成"已编译"，
+    # 页面永远停在旧内容且再也不会被判脏。旧 manifest 没有该字段时回落截断版。
+    def _dirty_of(stage: dict) -> dict:
+        return (stage.get("dirty_sessions_all")
+                or stage.get("dirty_sessions") or {})
+
+    dirty: set = set()
+    for sess in _dirty_of((a1.get("stages") or {}).get("l1", {})):
+        s, _, c = str(sess).partition("/")
+        if s and c:
+            dirty.add((s, c))
+
+    stale: set = set()
+    if not dirty and not full:
+        for key in _dirty_of((a2.get("stages") or {}).get("l2", {})):
+            s, _, c = str(key).partition("/")
+            if s and c:
+                stale.add(wiki_compile._out_stem(s, c) + ".md")
+        if not stale:
+            return dirty, stale, "没有可定位的脏会话"
+    return dirty, stale, ""
+
+
+def _update_locked(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
            workers: int = 0, on_progress: Callable[[str], None] | None = None,
            should_stop: Callable[[], bool] | None = None,
            offline_runner=None, offline_client=None,
@@ -814,12 +859,20 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
     前提：两级都有 manifest（没有锚点就无法增量 —— 先全量编译一次）。
     """
     import time
+    from agentmemhub import product_guard
+    product_guard.guard(l1_dir, "L1 产物目录")
+    product_guard.guard(l2_dir, "L2 产物目录")
     root = _ensure_scripts_on_path()
     l1 = Path(l1_dir)
     l2 = Path(l2_dir)
     if not db:
         db = _default_db()
     t0 = time.time()
+    # 基线晋升只认启动时这份输入状态。编译期间实时库还会被 MCP/面板写入；
+    # 收尾时重读全库会把那些新记忆记成“已编译”，从此永远漏编。
+    before_inputs, before_sessions = wm.snapshot_state(db)
+    old_mf1 = wm.load_manifest(wm.manifest_path(l1_dir, "l1"))
+    old_mf2 = wm.load_manifest(wm.manifest_path(l2_dir, "l2"))
 
     # **取消只在阶段边界生效**（`should_stop` 由面板长任务传进来）。理由：
     # L1、L2 两段各自是黑盒（`compile_all` / `aggregate.run`），中途打断会在
@@ -861,19 +914,13 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
     except Exception as e:                      # noqa: BLE001 —— 旁路，快照失败不阻塞
         snap = {"id": None, "error": str(e)[:200]}
 
-    dirty_sessions = set()
-    for sess in (a1["stages"]["l1"].get("dirty_sessions") or {}):
-        s, _, c = sess.partition("/")
-        if s and c:
-            dirty_sessions.add((s, c))
-    if not dirty_sessions and not full:
-        # ⚠️ `full=True` 时必须放过这一道：全量**不依赖脏会话** —— 它要重来的是
-        # "域结构"（这正是"『待整理』域撑不住"时该做的事）。若在这里早退，全量
-        # 就永远跑不起来（实测：2026-10-04 写测试时正是被这道挡住）。
-        return {"updated": False, "message": "没有可定位的脏会话"}
-
     import wiki_aggregate
     import wiki_compile
+
+    # 本轮要动的东西：L1 脏会话 + （L1 已同步时）L2 落后反推出的受影响 L1 文件
+    dirty_sessions, l2_stale_touched, early = _resolve_dirty(a1, a2, full=full)
+    if early:
+        return {"updated": False, "message": early}
 
     # ---- 2. 重编脏会话的 L1 ----
     if _why := _stopped():
@@ -920,6 +967,7 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
 
     # 本次动过的 L1 文件 = 重编会话的产物 + 新文件 + 已删除会话的旧文件名
     touched = {"%s.md" % wiki_compile._out_stem(s, c) for s, c in dirty_sessions}
+    touched |= l2_stale_touched
     touched |= new_files
     touched |= {f.rsplit(".", 1)[0] + ".md" for f in removed_files}
     dirty_domains = sorted(n for n, fs in domain_map.items() if set(fs) & touched)
@@ -992,6 +1040,15 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
                 "hints": ["没有可提交的脏域（L2 基线落后，但 L1 没有新变化可定位到域）"
                           "—— 请用 `agentmemhub wiki --action batch-resubmit` 重提"
                           "已终局的任务；确需全量重编请显式跑实时 update"]}
+    # **实时模式下的同类保险**：`preset` 为空时聚合层会回退到"全量归域 +
+    # 全库重编"（实测 449 页，极贵）。走到这里说明基线确实落后却没定位到域
+    # （典型：L2 页缺 `from_files` 反向映射），此时**宁可早退并明说**，
+    # 也不要悄悄烧一小时把知识库整库重编一遍。
+    if not preset and not full:
+        return {"updated": False,
+                "message": "L2 基线落后，但定位不到可重编的域（L2 页可能缺 "
+                           "from_files 反向映射）—— 请显式跑 "
+                           "`wiki --action full-run` 全量重建，或先排查产物完整性"}
     args = SimpleNamespace(
         src=str(l1), out=str(l2), db=db, stage="all", workers=workers or 0,
         limit=0, domain="", dmin=20, dmax=60, batch=120, min_pages=2,
@@ -1055,8 +1112,17 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
                         "aborted": _why}
         else:
             # ---- 5. linkfix（L2 标题可能变）----
-            import wiki_linkfix
-            fix = wiki_linkfix.run_fix(l2, dry_run=False)
+            # `run_fix` 可能抛（磁盘/权限/解析异常）。在线路径此前没有 try：
+            # 页面已写盘、却停在刷基线之前 —— 下轮 align 仍判脏，整批 L2 再花钱编一遍。
+            # 与离线落盘同一个口径：失败不向上抛、记下 error、照常前进到 manifest，
+            # 并用 hints 让人看见（链接可能残破，可手动补跑 wiki_linkfix）。
+            try:
+                import wiki_linkfix
+                fix = wiki_linkfix.run_fix(l2, dry_run=False)
+            except Exception as e:              # noqa: BLE001 —— 产物已写，失败不该回滚流程
+                fix = {"error": "%s: %s" % (type(e).__name__, str(e)[:160])}
+                _audit({"event": "linkfix_error", "ok": False,
+                        "error": fix["error"], "mode": "online"})
             # ---- 5b. 产物链接验收（Obsidian 权威口径）----
             # linkfix 已把链接写成 `[[文件名|显示]]` 形态；这里再用 Obsidian 自己的
             # CLI 复核 —— 不通过说明 linkfix 没兜住（新写法 / 新边界），必须让人
@@ -1076,8 +1142,24 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
     failed_ids: set[int] = set()
     for r in l1_results:
         failed_ids.update(r.get("failed_ids") or [])
-    mf1 = wm.build_manifest("l1", db, drop_sessions=bad_sessions,
-                            drop_ids=failed_ids)
+    success_sessions = {"%s/%s" % (s, c) for s, c in dirty_sessions}
+    success_sessions -= {"%s/%s" % (s, c) for s, c in bad_sessions}
+    all_l1 = set(before_sessions)
+    if old_mf1:
+        all_l1 |= set((old_mf1.get("sessions") or {}).keys())
+    # L2 自己也可能保留只有旧 mf2 才记录的会话（例如整会话最后一条记忆被
+    # hard-drop 后 mf1 已摘掉、mf2 还没清）。scope 必须并上 old_mf2，
+    # 否则这些已不存在的输入永远无法从 L2 基线退出，align 每轮都报脏。
+    all_l2 = set(all_l1)
+    if old_mf2:
+        all_l2 |= set((old_mf2.get("sessions") or {}).keys())
+    bad_keys = {"%s/%s" % (s, c) for s, c in bad_sessions}
+    scope_l1 = (all_l1 - bad_keys) if full else success_sessions
+    mf1 = wm.advance_manifest(
+        old_mf1, "l1", before_inputs=before_inputs,
+        before_sessions=before_sessions,
+        scope_sessions=scope_l1,
+        drop_ids=failed_ids, extra={"src_db": str(Path(db))})
     wm.write_manifest(wm.manifest_path(l1, "l1"), mf1)
     dirs = {n: (m.get("dir") or "") for n, m in dom_meta.items()}
     for n, dn, _ in preset:
@@ -1104,14 +1186,16 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
         # **中止 / 离线提交时都绝不刷新 L2 清单** —— 保留旧基线，脏数据保持"脏"，
         # 下次写入（或离线回读轮）自然重试。刷新了就等于告诉 align"这批脏数据
         # 已编译"，它们再也不会被重跑。
-        mf2 = wm.load_manifest(wm.manifest_path(l2, "l2")) or {"n_inputs": 0}
+        mf2 = old_mf2 or {"n_inputs": 0}
     else:
         # **没真正写出来的脏域，其输入绝不能进新基线** —— 没编译却记成已编译就是
         # 永久掩盖。判据与理由见 `_l2_skip_ids()`。
         written = set(l2_run.get("written_domains") or [])
         skip_ids = _l2_skip_ids(dom_out, dirty_domains, written, l2_skipped)
-        mf2 = wm.build_manifest("l2", db, drop_sessions=bad_sessions,
-                                drop_ids=failed_ids | skip_ids, extra={
+        mf2 = wm.advance_manifest(old_mf2, "l2",
+            before_inputs=before_inputs, before_sessions=before_sessions,
+            scope_sessions=all_l2 - bad_keys,
+            drop_ids=failed_ids | skip_ids, extra={
             "src_dir": str(l1),
             # 与聚合自己写的那份同口径：**本轮实际产出的 L2 页数**
             "n_pages": int(l2_run.get("pages") or 0),
@@ -1129,8 +1213,9 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
     try:
         from agentmemhub import wiki_index
         from agentmemhub.rag.ingest import open_index
-        from agentmemhub.rag.config import load_settings
-        conn = open_index(load_settings().index_db)
+        # 必须使用本次更新实际编译的那个库；再读默认值会在 slim/自定义
+        # data_dir 下把页面投影写进另一套索引库。
+        conn = open_index(db)
         try:
             # **所有页面根**（L2 + 投喂交付物 kb）—— 单点定义在
             # `wiki_index.page_roots()`，CLI/面板/wiki 管道共用，免得漂移
@@ -1177,6 +1262,11 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
         hints.append("L2 有 %d 个域因**页数崩塌**被跳过（%s）—— 已保留旧产物且"
                      "**未计入新基线**，下次会重试；若反复出现说明该域的细分仍不稳定"
                      % (len(l2_skipped), "、".join(l2_skipped[:3])))
+    if fix.get("error"):
+        hints.append("**linkfix 执行异常**（%s）—— 页面已写盘，本轮照常刷新 L2 基线"
+                     "（与离线落盘同口径）；互链可能残留未修复，请先跑 "
+                     "`python scripts/wiki_linkfix.py --dir <L2目录>` 复查"
+                     % fix["error"])
     # 链接验收：**不通过必须让人看见**（产物是给人看的，死链点一下就出现空白笔记）
     if link_check.get("available") and not link_check.get("ok"):
         hints.append("**产物链接验收未通过**：Obsidian 报 %d 个未解析目标 / %d 条链接"
@@ -1186,6 +1276,10 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
                         link_check.get("total_links", 0),
                         "、".join(x["link"][:24] for x in (link_check.get("items") or [])[:2])))
 
+    linkfix_out = ({k: fix.get(k, 0) for k in ("total", "ok", "fixed", "dropped")}
+                   if fix else {"skipped": True})
+    if fix.get("error"):
+        linkfix_out["error"] = fix["error"]
     return {
         "updated": True,
         "db": db,
@@ -1195,8 +1289,7 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
                "removed_files": removed_files},
         "dirty_domains": dirty_domains,
         "l2": l2_stats,
-        "linkfix": ({k: fix.get(k, 0) for k in ("total", "ok", "fixed", "dropped")}
-                    if fix else {"skipped": True}),
+        "linkfix": linkfix_out,
         # 产物链接验收（Obsidian 权威口径）：available=False 表示"没验成"（它没运行），
         # 不是失败；ok=True 才是唯一通过标准。见 `_verify_links()`。
         "link_check": link_check,
@@ -1207,3 +1300,28 @@ def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
         "hints": hints,
         "seconds": round(time.time() - t0, 1),
     }
+
+
+def update(*, l1_dir: Path | str, l2_dir: Path | str, db: str = "",
+           workers: int = 0, on_progress: Callable[[str], None] | None = None,
+           should_stop: Callable[[], bool] | None = None,
+           offline_runner=None, offline_client=None,
+           offline_deadline_s: float = 0.0, offline_plan: bool = False,
+           full: bool = False) -> dict[str, Any]:
+    """增量更新入口：先取得跨进程单飞行锁，再执行实际更新。
+
+    锁覆盖 align、L1/L2 写盘、manifest 与页面投影全程。所有直接调用方
+    （CLI / 面板 / 触发器 / 批量）都经过这里，不再只锁自动触发器那条路。
+    """
+    from agentmemhub.run_lock import exclusive, wiki_key
+
+    with exclusive(wiki_key(l1_dir, l2_dir)) as got:
+        if not got:
+            return {"updated": False, "busy": True,
+                    "message": "已有另一轮 wiki 更新正在运行；本次未启动，避免并发写产物"}
+        return _update_locked(
+            l1_dir=l1_dir, l2_dir=l2_dir, db=db, workers=workers,
+            on_progress=on_progress, should_stop=should_stop,
+            offline_runner=offline_runner, offline_client=offline_client,
+            offline_deadline_s=offline_deadline_s, offline_plan=offline_plan,
+            full=full)

@@ -1,6 +1,6 @@
 [project]
 name = "agentmemhub"
-version = "0.1.0"
+version = "4.0.0"
 description = "统一提取多 Agent Harness 会话为全量事件流 → 内置记忆引擎 agentmemhub.rag（向量化/混合召回/价值评分，进程内直调）"
 readme = "README.md"
 requires-python = ">=3.10"

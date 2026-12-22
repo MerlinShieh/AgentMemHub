@@ -32,7 +32,7 @@
 relevance = best_channel_score            # 各通道拉到同一 (0,1] 尺度取最好
           + 0.4 × Σ 1/(60 + rank_i)       # 多通道一致命中 → 投票 lift
     ↓
-价值偏置（可选 ValueProvider：≤0.3 有界 + 30 天半衰期）
+价值偏置（可选 ValueProvider：≤0.3 有界 + 180 天半衰期、90 天保鲜期）
     ↓
 相对阈值闸门（×0.2，多通道强信号可 bypass；**页面豁免**——rel 天然低一个量级）
     ↓

@@ -84,7 +84,7 @@ def test_http_tools_call_online(engine_request, _auth):
     assert "用 SQLite 存事件流" in text
     # 转发请求体正确（第一次调用是 search，第二次是 overview）
     _, kwargs = engine_request.call_args_list[0]
-    assert kwargs["body"] == {"agent": "hermes", "query": "存储设计"}
+    assert kwargs["body"] == {"agent": "hermes", "query": "存储设计", "topK": 8}
 
 
 def test_http_bad_content_type_415():

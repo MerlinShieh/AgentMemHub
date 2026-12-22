@@ -46,10 +46,19 @@
 | `logs/asrag-<component>.log` | `rag.logkit.get_logger(component, log_dir)`，并设 `propagate = False` | `ingest` / `eval` / `search` 等组件的文本日志 | 组件级隔离（这些记录不会再进 `asrag.log`） |
 | `logs/engine.log` | `engine_api._log_file()` | 引擎门面的历史日志文件（v2.8 起进程内直调，**通常为空**） | 排查引擎层问题优先看 `mcp.log` / `asrag*.log` |
 | `logs/tasks/<job_id>.log` | `logs.append_task_line(job_id, line)`（`web/app.py:_logged_task()` 逐行转写） | 看板后台任务的**完整输出**（纯文本，非 JSONL） | 页面关掉 / 进程中断后追溯 |
-| `logs/wiki_trigger_state.json` | `wiki_triggers.STATE_FILE` | 触发状态（`last_update_at` / `update_started_at` / `last_error` / `fired`）；`wiki_triggers._LOCK_FILE` 是单飞行锁（两者都是**相对路径** `Path("logs")/…`，跟随进程 CWD，不走 `logs.log_dir()`） | 不是日志，但排查触发器必须一起看 |
+| `logs/wiki_trigger_state.json` | `wiki_triggers.state_path()`；同目录的 `wiki_update.lock` 走 `lock_path()` | 触发状态（`last_update_at` / `update_started_at` / `last_error` / `fired`）与单飞行锁。两者都**惰性派生自 `logs.log_dir()`**（不是相对 CWD 的 `Path("logs")`，所以跟随 `AGENTMEMHUB_LOG_DIR` 与数据目录迁移） | 不是日志，但排查触发器必须一起看 |
 
 实盘核对（2026-09-27）：`logs/` 下另有 `asrag-eval.log` / `asrag-ingest.log` / `asrag-search.log`；
 **没有** `asrag-bridge.log`（`asrag.bridge` 没走 `logkit`，它的记录在 `asrag.log`）；**没有** `logs/archive/`（尚未滚动过）。
+
+**日志目录在哪、怎么搬**：`logs.log_dir()`（`agentmemhub/logs.py`）按优先级三档 ——
+① `AGENTMEMHUB_TEST_LOG_DIR`（**沙箱专用**，由 `tests/conftest` 的 autouse 夹具置位，
+逃逸线程与子进程也躲不开）→ ② `AGENTMEMHUB_LOG_DIR`（**生产覆盖**，2026-12 新增，默认不设）
+→ ③ `<程序根>/logs`。第 2 档存在的理由：`logs` 配置段**没有 `dir` 键**（只有 `rotate` 与
+`files`），而多套数据（如 `database_slim/` 那套精简版，配合 `AGENTMEMHUB_CONFIG` 指向另一份
+yaml）必须各有自己的日志目录 —— 共用 `logs/` 会让两边看到**对方的** `wiki_trigger_state.json`，
+静默误判"已是最新"而不编译。真实判定在 `resolve_log_dir()`，`log_dir()` 只是薄包装
+（测试里 `monkeypatch.setattr` 换掉的就是后者）。
 
 ## 3. 标准头五项
 
@@ -142,7 +151,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 （见 §5.3 / §5.4）。本节的事件名全部来自代码 grep，**不含仅测试文件里出现的值**
 （`tests/test_logs_format.py` 用过 `event="note"`、`"x"`、`"a"`、`"b"`，生产代码没有写入点）。
 
-### 5.1 `logs/wiki.log`（33 个事件：21 个流水线 + 12 个离线批处理）
+### 5.1 `logs/wiki.log`（38 个事件：23 个流水线 + 15 个离线批处理）
 
 | event | 所属流 | 关键字段 | 含义 | 排查用途 |
 |---|---|---|---|---|
@@ -159,6 +168,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 | `run_end` | wiki.log | `script`、`ok` / `failed`（L1）或 `domains`（L2）、`pages`、`skipped`、`seconds`、`call_seconds`、`usage` | 一轮结束汇总 | 花了多少 token / 钱；`seconds` 是**墙钟**（机器休眠会撑大）、`call_seconds` 是**累计调用耗时**（真实在等 LLM 的时间），两者并列防误判 |
 | `manifest` | wiki.log | `script`、`stage`（`l1` / `l2`）、`n_inputs`、`domains`（L2） | 编译清单（`manifest_l1.json` / `manifest_l2.json`）已写 | 与 `align` 的 diff 锚点；没有它，"库改了什么"无从得知 |
 | `link_check` | wiki.log | `ok`、`available`、`unresolved_targets`、`unresolved_links`、`error`、`note` | Obsidian 权威口径的产物链接验收 | `[[…]]` 是否点得开；`available=False` 表示**没法验**（不是失败），`ok=True` 才是唯一通过标准。**未验成时 `error` 留空、原因放 `note`、`ok=True`** —— 否则标准头自动判 `error` 级，每轮更新都刷一条假告警（2026-10-19 修） |
+| `linkfix_error` | wiki.log | `ok=false`、`error`（`类型: 消息`）、`mode`（`online` / `offline`） | `wiki_linkfix.run_fix()` **抛异常**（2026-12-17 起兜住） | 页面已写盘、本轮仍刷新 L2 基线（与离线的落盘口径一致）→ 互链可能残留未修；看 `error` 后手跑 `scripts/wiki_linkfix.py --dir <L2目录>` 复查。本事件**不阻断**更新，`update()` 的 `linkfix.error` 与 `hints[]` 也同时可见 |
 | `page_index` | wiki.log | `ok`、`seconds`、`pages`、`inserted`、`updated`、`unchanged`、`removed`、`skipped_empty`、`error` | 页面层投影进召回面（L2 知识页 → `units`） | 收尾那段空窗期的判断依据。⚠️ `seconds` 只反映**变化页**的开销（2026-10-20 起只重算变化页；此前是整库重编码，实测 626 页要 188 秒）—— 它变大说明"这轮真的改了很多页"，不是"投影变慢了" |
 | `trigger_check` | wiki.log | `hook`（`write` / `manual`）、`should_run`、`reasons[]`、`due_slots[]`、`dirty`、`last_update_at` | 触发器判定结果，**不跑也记** | 回答"某次为什么触发 / 为什么没触发"，不必靠 `fired` 记录反推 |
 | `trigger_skip` | wiki.log | `hook`、`message` | 单飞行锁没拿到（可能来自其它进程），本次跳过 | 区分"没触发"与"被跳过"（并发时"本次没跑"此前完全查不到） |
@@ -167,6 +177,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 | `trigger_update_error` | wiki.log | `hook`、`error`、`seconds`、`reasons[]` | `wiki.update()` 抛异常（`level=error`） | MCP 那条 daemon 路径会丢弃返回值，这条是它**唯一的**留痕 |
 | `trigger_fired_skipped` | wiki.log | `hook`、`l1_failed`、`reasons[]` | L1 有会话编译失败 → 不算成功、不消耗当日触发额度 | "部分失败不算成功"的判据；下次写入自然重试 |
 | `trigger_error` | wiki.log | `hook`、`error`；MCP 侧另有 `stage="mcp_probe"` | 触发器外层兜底异常 | 连 `on_memories_written()` 都没兜住的情况（正常结果由 `trigger_check` / `trigger_update_*` 覆盖） |
+| `stop_requested` | wiki.log | （无额外业务字段；`ts`/`level`/`module`/`line` 为标准头） | 有人通过 `POST /api/wiki/trigger/stop` 或 `wiki_triggers.request_stop()` 请求停止正在进行的 wiki 更新 | 只是**请求**：旗标在 `logs/wiki_update.stop`，`wiki.update()` 到下一个阶段边界才收工（不硬杀线程）。响应 409 表示当时没有在跑的更新、不会写本事件；状态看 `status()["in_progress"]["stop_requested"]` |
 
 **批量任务事件**（6 个，2026-09-29 随 M0 落地，写点在 `agentmemhub/batch_client.py::_audit`）：
 
@@ -188,12 +199,21 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 | `batch_repair` | wiki.log | `ok`、`custom_id`、`error` | 一条坏 JSON 走了 **`repair_model` 兜底**（离线回读时才做） | `ok=False` 说明修复也失败（原文仍保留，下轮可再修或重试）。为什么需要它：实时路一直有这一步，离线路此前缺，同一条输出会在两条路上质量不同 |
 | `batch_repair_done` | wiki.log | `tried`、`repaired`、`max_repair` | 一次回读的**修复汇总**（只在本轮真有坏 JSON 时记） | `tried < repaired` 说明部分没救回来；`tried == max_repair` 说明**撞了单轮上限**（`wiki.batch.max_repair`），其余留给下轮 |
 
-### 5.2 `logs/memory.log`（2 个事件）
+### 5.2 `logs/memory.log`（7 个事件）
 
 | event | 所属流 | 关键字段 | 含义 | 排查用途 |
 |---|---|---|---|---|
-| `write` | memory.log | `memory_id`、`content_hash`、`source`、`conversation_id`、`type`、`confidence`、`topic`、`result`（`inserted` / `revived` / `duplicate`）、`slice_key`、`content`（**全文**）、`chars`、`path`；Agent 直写经 `audit_extra` 追加 `trace_id` / `importance` / `value` / `tags` / `actor` | 一条记忆**落表**（`distilled_memories`）的事实；`result` 区分新增、归档条目复活、同内容重复写入尝试 | 回答"当时到底写进去了什么"；`duplicate` 解释"为什么新增数为 0"；`slice_key`（直写为 `mcp:<hash>`）可溯源到 MCP 的 `trace_id` |
+| `write` | memory.log | `memory_id`、`content_hash`、`source`、`conversation_id`、`type`、`confidence`、`topic`、`result`（`inserted` / `revived` / `duplicate`）、`slice_key`、`content`（**全文**）、`chars`、`path`；**有来源会话时**追加 `source_session_id`（`dsh:<会话ID>`，空值不写该字段）；Agent 直写经 `audit_extra` 追加 `trace_id` / `importance` / `value` / `tags` / `actor` / `source_session_origin` / `source_project_origin` / `ttl_days`（**只在传了且非 0 时有意义**，记的是原始天数入参而非到期 epoch） | 一条记忆**落表**（`distilled_memories`）的事实；`result` 区分新增、归档条目复活、同内容重复写入尝试；`source_session_origin` 是来源会话的取值来源（`param` 调用方传入 / `inferred` 服务端推断 / `none`），`source_project_origin` 是**项目桶**的取值来源（`param` 显式传入 / `activity` 活动推断 / `workspace` 回退工作区 / `none` 都没有） | 回答"当时到底写进去了什么"；`duplicate` 解释"为什么新增数为 0"；`slice_key`（直写为 `mcp:<hash>`）可溯源到 MCP 的 `trace_id`；**两个 `*_origin` 字段是填充率与推断占比的唯一统计口径**（如 `rg '"source_project_origin": "activity"'` 看活动推断命中率） |
 | `read` | memory.log | `path`（`mcp` / `http`）、`actor`（Agent 名 / `panel`）、`query`、`top`、`hits`、`origin_filter` / `kinds{}`、`elapsed_ms` | 一次记忆**检索**；读也留痕 | 区分"没写过"与"写了但没召回"——对比 `write` 的 `content` 与 `read` 的 `query` / `hits` |
+| `conflict_detected` | memory.log | `conflict_id`、`unit_new`、`unit_old`、`kind`（`conflict` / `evolution`）、`rule_hit`（命中的规则名）、`similarity` | 规则层判定出**一条新旧矛盾**（M2）；只在真正插入新纪录时写，重复扫描不重复记 | 回答"这条冲突哪来的、按哪条规则判的"；`rule_hit` 分布是调规则精度的唯一依据（§11.3 的四轮收敛就靠它） |
+| `lifecycle_archive` | memory.log | `unit_ids`（实际归档的）、`by`（`panel` / `cli`）、`reason`、`requested`、`changed`、`skipped`、`errors`、`ok` | 人工**归档**一批记忆（M3）：召回层 `manual_value=0` + wiki 层 `wiki_ignore_at`，双投影一起锁 | 归档是不可逆动作里**最常做**的那个，必须能回答"谁在什么时候归档了什么"；`skipped` / `errors` 区分"没做"与"做失败" |
+| `lifecycle_restore` | memory.log | `unit_ids`、`by`、`requested`、`changed`、`skipped`、`errors`、`ok` | 人工**恢复**归档（M3）：清 `manual_value` 与 `wiki_ignore_at` | 与 `lifecycle_archive` 配对使用，用于回答"这条为什么又出现了"；恢复会让下次增量把受影响页面重编 |
+| `lifecycle_conflict_resolve` | memory.log | `conflict_id`、`action`（`superseded` / `kept_both` / `dismissed`）、`by`、`changed` | 人工**处置**一条冲突（M3 起统一经 `lifecycle` 层） | `changed=false` 说明该冲突已被处置过（幂等），不是失败 |
+| `expire` | memory.log | `now`（判定用的 epoch）、`expired`（到期条数）、`removed`（实际从 `units` 删掉的投影行数） | **TTL 到期退场**（P1b-2）：把 `expires_at` 已到的记忆从召回投影里移除；**账本一行不删**、`status` 不变 | `expired > 0 但 removed == 0` = 到期条目本来就没投影过（正常）；`removed` 是双投影之和（`dst_` + `mcp_`）。只在**真有删除**时写，否则每次 `memory_save` 都刷一条噪声 |
+
+> **为什么生命周期事件进 `memory.log` 而不是 `web.log`**：归档/恢复改的是**数据结构本身**
+> （`unit_values` / `distilled_memories`），与"谁在哪个接口点的"无关 —— 排查时要能和
+> `write` / `read` 排在同一条时间线上看。`web.log` 只记接口层动作。
 
 `path` 由 `logs.memory_path()`（contextvar）标记，未标记时为 `unknown`。内容记**全文**是有意的：
 蒸馏记忆受 `distill.CONTENT_MAX = 120` 的代码级硬截断（实测没有任何模型稳定遵守提示词，故由代码兜底），
@@ -213,7 +233,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 凭 `trace_id` 可回查，日志里再存一份既冗余也让敏感内容二次落盘）；其余长度 > 300 的字符串截到 300 加 `…`。
 `result_head` 上限 `_AUDIT_TEXT_CAP = 400`。
 
-### 5.4 `logs/web.log` 与 `logs/cli.log`（无 `event` 字段）
+### 5.4 `logs/web.log` 与 `logs/cli.log`（操作记录无 `event` 字段；配置审计例外，见 §5.8）
 
 这两份是 `logs.record(msg, level, actor, dest)` 写的"操作记录"，靠 `actor`（`web` / `cli` / `mcp`）与 `msg` 前缀区分。
 按 `msg` 前缀归类（全部来自代码 grep）：
@@ -230,6 +250,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 | `ingest sources=… full=… → N 会话, M 事件`、`sync → …`、`clean(…)`、`rebuild(…) → …`、`score(<mode>) → …`、`distill(<mode>) → …`、`weight <ref> → value=… clear=…`、`vectorize … completed=…` | cli.log | `ts` / `level` / `actor="cli"` / `msg` | CLI 与控制台的 `_cli_log()` 结果摘要（失败时 `level="error"`，`distill` 未执行时 `level="warn"`） |
 | `memory_save 写入未生效 id=… imported=0 skipped=…`、`memory_save 蒸馏表同步失败 id=…: …` | cli.log | `actor="mcp"`、`level="error"` | MCP 直写记忆的两条失败提示（写进 cli.log 而不是 web.log：不面板化） |
 | `看板启动（控制台）→ PID … 端口 …`、`看板停止（控制台）→ …`、`clean（控制台）→ …` 等 | cli.log | `actor="cli"` | 交互式控制台（`console.py`）的动作 |
+| `拒绝请求：Host 不在本机回环白名单（host=… method=… path=…）`、`拒绝跨站请求：Origin 不匹配（host=…）`、`拒绝跨站请求：Sec-Fetch-Site=…`、`拒绝 wiki 产物目录：…`、`拒绝 wiki 对齐 db：…`、`请求停止 wiki 更新（下一个阶段边界收工）` | web.log | `level="warn"`（最后一条为 info） | 2026-12-17 新增的 HTTP 边界日志：Host 白名单 / 同源校验 / wiki 路径守卫拒绝时留痕；停止请求写一条操作记录。排查"为什么 403/400"先看这里 |
 
 ### 5.5 `logs/tasks/<job_id>.log`
 
@@ -246,7 +267,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 |---|---|---|---|---|
 | `notify_write` | notify.log | `ok`（落库成功否）、`level`、`category`、`title` | 发了一条通知。**通知本身**落 SQLite `database/notify.db`（有已读态、可筛选）；这条是"谁在何时发了什么、落库成没成功"的**事实流水** | `ok=False` 说明走的是**降级路径**（落库失败，正文在 `logs/notify_fallback.jsonl`）——此时通知查不到，只能从降级文件里捞 |
 | `notify_write`（`deduped: true`） | notify.log | 同上 + `deduped` | **去重命中**：同一 `(category, title)` 在 `notify.dedup_window_s`（默认 300 秒）内已发过 → 不再落库、不再推送 | 排查"为什么少了一条通知"时看它；返回 `True` 表示"这条已被代表"，**不是失败** |
-| `notify_push` | notify.log | `ok`（推成功否）、`channel`（目前恒为 `pushplus`）、`level`、`category`、`title`、`error` | 把通知**推到微信**（Pushplus）的结果 | `ok=False` 时看 `error`：`disabled`/`no_token` 是没配，其余是网络或 token 问题。⚠️ **推送失败不影响落库** —— 通知仍在 `database/notify.db` 里查得到 |
+| `notify_push` | notify.log | `ok`（推成功否）、`channel`（目前恒为 `pushplus`）、`level`、`category`、`title`、`error` | 把通知**推到微信**（Pushplus）的结果 | `ok=False` 时看 `error`：`disabled`/`no_token` 是没配，`circuit_open` 是**失败熔断**（同一渠道连续真实失败 3 次后冷却 600 秒、期间不调通道）、其余是网络或 token 问题。⚠️ **推送失败不影响落库** —— 通知仍在 `database/notify.db` 里查得到 |
 
 ⚠️ **等级写法两条流不同**：通知 API 用 `warning`（更标准），写进本流时由
 `logs.audit_notify()` 映射成日志流的 `warn`。**映射必须在进 `standardize` 之前做** ——
@@ -273,6 +294,30 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 不 +1 会让本流**所有事件的 `line` 恒等**、字段作废 —— 同一坑 2026-10-04 在 wiki 流
 踩过（commit `78a6e02`），2026-10-12 在 feed 流又犯一次，已补守护测试
 （`tests/test_feed_text.py::test_日志_事件行号不是恒等值`）。
+
+### 5.8 配置审计（`config_change` 家族，2026-12-14）
+
+`logs/web.log`（面板 `PUT /api/config`）与 `logs/cli.log`（`agentmemhub config set`、
+`scripts/fetch_model.py`）里**唯一带 `event` 字段**的一组，由 `logs.audit_config()` 写。
+调用点是 `config_write._audit()` 传 `depth=4` —— 不 +1 的话标准头的 `module`/`line`
+会落在 `_audit` 自己那行（恒等值），对排查毫无意义；+1 后指向 `write_key` / `add_model`
+里的审计调用行（这与 §5.7 末尾 feed 流踩过的 `depth` 坑是同一个）。
+
+| event | 关键字段 | 含义 |
+|---|---|---|
+| `config_change` | `path` `old_raw` `new_raw` `file` `backup` `restart_required` `config_env` | 写回成功（info） |
+| `config_change_noop` | 同上（无 `backup`） | 值本来就一样，**文件未动** |
+| `config_change_rejected` | `path` `raw` `error` | 被拒（warn）：只读 / 未登记 / 类型 / 范围 / 换行注入；**密钥类键的 `raw` 打码成 `***`** |
+| `config_change_failed` | `path` `error` | 自检、备份或原子写失败（error）——文件按约定未动 |
+| `config_model_added` | `path` `rows` `fields` | `add_model` 往 `rag.models.<id>` 整段新增 |
+| `config_model_rejected` | `path` `error` | 模型注册被拒（warn）：非法 id / 空 rows / 已存在 / 文件不存在 |
+
+**为什么要单列这一组**：A2 验收的五个问题里第 ⑤ 问「配置被谁改成了什么」原先没有任何答案
+—— 面板改完配置**零痕迹**，只剩一个会被下一次写回覆盖的 `.bak`（实测 2026-12-14：
+`fix-config-write` 之前 `config_write.py` 全文 grep 不到一次 log 调用）。`config_change`
+这个名字**早在 2026-10 就登记在 §8 的计划表里**，实现时沿用而不是另起新名。
+面板确认框会显示**实际**备份名（`config_change.backup` 的 basename），不再是写死的
+`agentmemhub.yaml.bak` —— 设了 `AGENTMEMHUB_CONFIG` 时两者不是同一个文件。
 
 ## 6. 排查剧本
 
@@ -306,8 +351,8 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 
 | 步骤 | 命令 | 关注字段 |
 |---|---|---|
-| 全量时间线 | `python -m agentmemhub memory-log --limit 50` | 每行已渲染成 `[写·<path>] id=… source/type 内容摘要 ← result (N 字)` 或 `[读·<path>] q='…' 命中 N 条 {层级分布}` |
-| 只看写入 / 读取 | 加 `--event write` / `--event read` | — |
+| 全量时间线 | `python -m agentmemhub memory-log --limit 50` | 每行已渲染成 `[写·<path>] id=… source/type 内容摘要 ← result (N 字) [会话 …]` 或 `[读·<path>] q='…' 命中 N 条 {层级分布}`；行尾 `[会话 …]` 是**真实来源会话**（`dsh:<id>`，括号内标 `param` / `inferred`；历史记忆无此前缀）|
+| 只看写入 / 读取 | 加 `--event write` / `--event read`；生命周期动作用 `--event lifecycle_archive` 等（事件全集见 §5.2） | — |
 | 只看某条路径 | 加 `--path mcp\|http\|distill\|cli\|unknown` | `path` 是协议层用 contextvar 标记的来源 |
 | 关键词 | 加 `--grep <关键词>`，或 `--json` 后自己筛 | `content`、`query`、`trace_id`、`slice_key` |
 | 溯源到协议层 | 用 `write.trace_id`（直写）/ `slice_key` 去 `logs/mcp.log` 找同一个 `call_id` 的 `phase=call` | Agent 的 `args.note`（意图） |
@@ -351,7 +396,7 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 
 | 命令 | 参数 | 输出形态 |
 |---|---|---|
-| `python -m agentmemhub memory-log` | `--limit N`（默认 50，`0` = 全部）、`--event write\|read`、`--path mcp\|http\|distill\|cli\|unknown`、`--grep <关键词>`、`--json` | 逐行 `MM-DD HH:MM:SS [写·<path>] id=… …` / `[读·<path>] q='…' 命中 N 条 {…}`；末行 `共 N 条（<memory.log 路径>）`；无匹配时打印"无匹配的记忆操作记录（…）" |
+| `python -m agentmemhub memory-log` | `--limit N`（默认 50，`0` = 全部）、`--event write\|read\|expire\|conflict_detected\|lifecycle_archive\|lifecycle_restore\|lifecycle_conflict_resolve`、`--path mcp\|http\|distill\|cli\|unknown`、`--grep <关键词>`、`--json` | 逐行 `MM-DD HH:MM:SS [写·<path>] id=… …` / `[读·<path>] q='…' 命中 N 条 {…}` / `[lifecycle_archive] lifecycle_archive ids=1,2 by=panel`；写入行有来源会话时末尾追加 `[会话 dsh:…（param\|inferred）]`，设了 TTL 时再追加 `[TTL n 天]`（`--json` 输出完整未截断值）；末行 `共 N 条（<memory.log 路径>）`；无匹配时打印"无匹配的记忆操作记录（…）" |
 | `python scripts/mcp_log.py` | `--limit N`（默认 20）、`--tool <名>`、`--failed`、`--grep <关键词>`、`--call <call_id 前缀>`、`--json`、`--path <文件或目录>` | 每条 5~6 行：`[MM-DD HH:MM:SS] <tool> <OK\|失败\|无响应> <耗时ms \| 错误>` + `意图:` + `参数:` + `标识:` + `结果:` + `call_id:`；空结果时给出"MCP server 仍是旧进程"之类的提示 |
 | `python -m agentmemhub wiki --action failures` | `--out <产出目录>`（必需）、`--stage l1\|l2\|留空` | 失败清单路径、未解决条数、按原因分类（`quota` / `auth` / `model` 标"需人工处理"）、按阶段计数、致命类提示 |
 | `python -m agentmemhub wiki --action align` | `--out <目录>`，或 `--l1 <L1> --l2 <L2>`（两级一起给才能看同步性）、`--db <索引库>` | 各级 manifest 的 `generated_at` / `n_inputs`、新增/变更/失去输入、脏会话清单、引用有效性与正向覆盖率、两级同步判词 |
@@ -371,25 +416,24 @@ rg '"event": "write"' logs/memory.log              # 全部记忆写入
 rg '"phase": "call"' logs/mcp.log                  # 所有 MCP 调用发起
 ```
 
-## 8. A2 待实现的事件
+## 8. A2 事件落实追踪（现已全部转正）
 
-以下事件**尚未实现**，登记在此是为了让 A2（离线批处理 · MiMo Batch API）后续里程碑落地时一次补齐。
-来源：[batch-offline-plan.md](batch-offline-plan.md) §17.4「日志落实」。
+这里原本是 A2（离线批处理 · MiMo Batch API）**待实现**事件的登记表；来源：
+[batch-offline-plan.md](batch-offline-plan.md) §17.4「日志落实」。**截至 2026-12-14 已无待实现项**。
 
 > 已转正的：**批量动作的 6 个事件**（M0）、**`notify_write`**（M1，见 §5.6）、
 > **`offline_submitted`**（M2b-1）与 **`batch_import` / `batch_consumed` /
 > `batch_voided` / `batch_expired`**（M2b-2 回读，见 §5.1 末尾「批量任务事件」表）。
 > 其中 `batch_list` 是探测时才发现厂商有列表接口、后补的第 6 个。
 
-| event | 计划所属流 | 计划记录的内容 |
-|---|---|---|
-| `config_change` | 配置审计 | 谁 / 何时 / 哪个键 / 旧值 → 新值（`PUT /api/config` 白名单） |
+**`config_change` 也已转正（2026-12-14，见 §5.8）** —— 它当时是这张表的最后一行，
+同时也是 A2 验收第 ⑤ 问「配置被谁改成了什么」的唯一依赖。**至此 §8 没有待实现的事件**。
 
 A2 的验收要求是**这五个问题必须能被日志回答**：① 这轮 wiki 跑到哪了、断在哪 ② 花了多少 token / 多少钱
 ③ 离线任务等了多久、进度几比几、卡在哪个域 ④ 哪些域失败了、为什么 ⑤ 配置被谁改成了什么。
 其中 ①② 由既有流水线事件覆盖、③ 由 M0 的批量事件覆盖（`batch_create` 记 `n_requests`、
 `batch_retrieve` 记厂商 `counts`）、④ 部分覆盖（`domain_write_skipped` / `page_fail` / `run_aborted`）、
-⑤ 依赖上表最后一行。
+⑤ 由 §5.8 的 `config_change` 家族覆盖。
 
 另：A2 计划把 `docs/logging.md` 本身纳入验收门槛（事件字典覆盖 A2 全部新事件），
 并在 `docs/modules/*.md` 之外单独评估一份 `observability.md`（覆盖 `logs.py` / `failures.py` / `notify.py` / `snapshot.py`，

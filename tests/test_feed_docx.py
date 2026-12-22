@@ -327,6 +327,9 @@ def test_首段也没信息量时用占位标题并打标():
 # ---------------------------------------------------------------------------
 
 def test_老格式doc给出另存为指引(tmp_path, cfg):
+    # 默认白名单会先拒绝 .doc（unsupported_format）；这里显式允许它，专门
+    # 覆盖“白名单内但属于 LEGACY_EXTS，由转换器层给出另存为 .docx 指引”。
+    cfg.feed = lambda: {"accept": {"exts": [".doc"]}}
     p = tmp_path / "老文档.doc"
     p.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)   # OLE 魔数
     r = ingest(str(p), config=cfg, log=_quiet)

@@ -15,10 +15,22 @@ def tmp_log_dir(tmp_path):
 
 @pytest.fixture(scope="module")
 def project_settings():
-    """真实项目注册表（只读访问 models.json/models/）。"""
+    """真实项目注册表（只读访问 agentmemhub.yaml 的 rag.models 与 models/）。"""
     from agentmemhub.rag.config import load_settings
 
     return load_settings()
+
+
+@pytest.fixture()
+def embedder(project_settings, tmp_log_dir):
+    """真实 active 嵌入模型的小批量实例（检索/写入测试共用）。"""
+    import logging
+
+    from agentmemhub.rag.embedder import OnnxEmbedder
+
+    log = logging.getLogger("asrag.test.embedder")
+    log.addHandler(logging.NullHandler())
+    return OnnxEmbedder(project_settings.active_spec, batch_size=4, log=log)
 
 
 # ── fixture 源库：复刻 agentmemhub.db 关键结构 + 边界数据 ──────────────────

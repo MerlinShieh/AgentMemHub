@@ -19,6 +19,14 @@ def db(tmp_path):
     return str(tmp_path / "notify.db")
 
 
+@pytest.fixture(autouse=True)
+def _reset_push_circuit():
+    """熔断状态是进程级内存；每个用例从零开始，互不污染。"""
+    N._reset_push_circuit()
+    yield
+    N._reset_push_circuit()
+
+
 # ---------------------------------------------------------------------------
 # 基本读写
 # ---------------------------------------------------------------------------
@@ -356,6 +364,64 @@ def test_一个通道炸了不牵连别的(monkeypatch):
     finally:
         N._CHANNELS.pop("bad", None)
         N._CHANNELS.pop("good", None)
+
+
+def test_连续失败三次触发熔断_冷却期内不再调通道(monkeypatch):
+    """Pushplus 不可用时，别让每条通知都再等一次网络超时。"""
+    monkeypatch.setattr(N, "_notify_cfg",
+                        lambda: {"pushplus": {"enabled": True, "token": "tk"}})
+    calls = []
+
+    def _fail(**kw):
+        calls.append(1)
+        return {"ok": False, "error": "HTTPError: 503"}
+
+    monkeypatch.setattr(N, "pushplus_send", _fail)
+    for i in range(3):
+        r = N.push("warning", "batch", "标题%d" % i)["pushplus"]
+        assert r["ok"] is False and bool(r.get("circuit_open")) is (i == 2)
+    assert len(calls) == 3
+    r4 = N.push("warning", "batch", "第四次")["pushplus"]
+    assert r4 == {"ok": False, "skipped": "circuit_open"}
+    assert len(calls) == 3, "熔断期内不能再调用通道"
+
+
+def test_一次成功清零失败计数_冷却到期可再试(monkeypatch):
+    monkeypatch.setattr(N, "_notify_cfg",
+                        lambda: {"pushplus": {"enabled": True, "token": "tk"}})
+    seq = [{"ok": False, "error": "e"}, {"ok": False, "error": "e"},
+           {"ok": False, "error": "e"}]
+    calls = []
+
+    def _send(**kw):
+        calls.append(1)
+        return seq[len(calls) - 1]
+
+    monkeypatch.setattr(N, "pushplus_send", _send)
+    for i in range(3):
+        N.push("warning", "batch", "前%d" % i)
+    assert N.push("warning", "batch", "x")["pushplus"]["skipped"] == "circuit_open"
+    # 冷却到期：半开试探一次就成功，失败计数清零。
+    N._PUSH_STATE["pushplus"]["open_until"] = time.time() - 1
+    # 上一步已把调用计数推进到 6? 不——熔断那次没调通道；这里换新序列。
+    seq[:] = [{"ok": True}, {"ok": False, "error": "e"}, {"ok": False, "error": "e"},
+              {"ok": False, "error": "e"}]
+    calls.clear()
+    assert N.push("warning", "batch", "半开")["pushplus"]["ok"] is True
+    # 成功清零：再失败两次仍不该熔断（旧计数已清零）。
+    for i in range(2):
+        r = N.push("warning", "batch", "再败%d" % i)["pushplus"]
+        assert r["ok"] is False and "circuit_open" not in r
+    assert N.push("warning", "batch", "第三次")["pushplus"]["circuit_open"] is True
+    assert N._PUSH_STATE["pushplus"]["failures"] == 3
+
+
+def test_跳过不算失败(monkeypatch):
+    monkeypatch.setattr(N, "_notify_cfg",
+                        lambda: {"pushplus": {"enabled": False, "token": ""}})
+    for _ in range(5):
+        assert N.push("warning", "batch", "x")["pushplus"]["skipped"] == "disabled"
+    assert N._PUSH_STATE["pushplus"]["failures"] == 0
 
 
 def test_未知通道如实报(monkeypatch):

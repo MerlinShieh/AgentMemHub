@@ -23,7 +23,6 @@ def _isolated(monkeypatch, tmp_path):
     （实时规则不命中 ⇒ `update` 不被调用）。离线那份由各用例自行 patch。
     """
     monkeypatch.setattr(wt, "_targets", lambda: (tmp_path, tmp_path, ":memory:"))
-    monkeypatch.setattr(wt, "_take_lock", lambda: True)
     monkeypatch.setattr(wt, "_single_flight", lambda: _null_cm())
     monkeypatch.setattr(wt, "get_effective_config",
                         lambda: {"enabled": True, "schedule": [],

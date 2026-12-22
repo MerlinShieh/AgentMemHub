@@ -312,3 +312,58 @@ def test_子进程也继承沙箱日志目录():
 
     assert got != str(PROJECT_ROOT / "logs"), "子进程仍会写生产日志：%s" % got
     assert got == os.environ[logs.SANDBOX_LOG_DIR_ENV], "子进程应继承沙箱日志目录"
+
+
+def _无沙箱(monkeypatch):
+    """把测试沙箱那两个变量摘掉，回到"生产进程"的视角。"""
+    monkeypatch.delenv(logs.SANDBOX_ENV, raising=False)
+    monkeypatch.delenv(logs.SANDBOX_LOG_DIR_ENV, raising=False)
+
+
+def test_生产环境日志目录可被环境变量覆盖(monkeypatch, tmp_path):
+    """多实例并存（瘦身重构那套）用它把日志根挪到 `logs_slim`。
+
+    注意测的是 `resolve_log_dir()` 而不是 `log_dir()`：`audit_dir` 夹具是 autouse，
+    已把 `log_dir` 换成替身，只有前者能验"没有替身时认不认环境变量"。
+    """
+    from agentmemhub.config import PROJECT_ROOT
+
+    _无沙箱(monkeypatch)
+    target = tmp_path / "logs_slim"
+    monkeypatch.setenv(logs.LOG_DIR_ENV, str(target))
+
+    assert logs.resolve_log_dir() == target
+    assert logs.resolve_log_dir() != PROJECT_ROOT / "logs"
+
+
+def test_触发状态文件跟随日志目录迁移(monkeypatch, tmp_path):
+    """`wiki_trigger_state.json` 的落点由 `log_dir()` 决定 —— 必须一起挪走。
+
+    两套数据共用同一个状态文件时，触发判定会互相看到对方的标记、静默认为
+    "已是最新"而不编译。
+    """
+    from agentmemhub import wiki_triggers
+
+    target = tmp_path / "logs_slim"
+    monkeypatch.setattr(logs, "log_dir", lambda: target)
+
+    assert wiki_triggers.state_path() == target / "wiki_trigger_state.json"
+
+
+def test_沙箱日志目录优先于生产覆盖(monkeypatch, tmp_path):
+    """测试绝不能因为外部设了 `AGENTMEMHUB_LOG_DIR` 就写到那个目录里去。"""
+    monkeypatch.setenv(logs.SANDBOX_ENV, "1")
+    monkeypatch.setenv(logs.SANDBOX_LOG_DIR_ENV, str(tmp_path / "sandbox"))
+    monkeypatch.setenv(logs.LOG_DIR_ENV, str(tmp_path / "prod"))
+
+    assert logs.resolve_log_dir() == tmp_path / "sandbox"
+
+
+def test_没配生产覆盖时回落程序根日志目录(monkeypatch):
+    """不设变量 = 行为与改动前完全一致（默认路径零变化）。"""
+    from agentmemhub.config import PROJECT_ROOT
+
+    _无沙箱(monkeypatch)
+    monkeypatch.delenv(logs.LOG_DIR_ENV, raising=False)
+
+    assert logs.resolve_log_dir() == PROJECT_ROOT / "logs"

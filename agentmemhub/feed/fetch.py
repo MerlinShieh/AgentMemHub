@@ -12,16 +12,19 @@ UA 是硬需求（实测）
 同一个公众号链接：不带浏览器 UA 只拿到 **18 KB 的桩页**，带 UA 才拿到 **3.6 MB 真页**。
 所以默认 UA 必须是浏览器形态 —— 这不是"伪装"，是**拿到作者意图公开的那份文档**。
 
-代理
-====
-项目惯例是 `HTTP_PROXY=http://127.0.0.1:7897`；`httpx` 默认读环境变量（`trust_env`），
-所以调用方只要把环境变量设好即可，不必在代码里硬编码代理地址。
+出网校验（SSRF）
+================
+`fetch()` 是投喂模块唯一的出网口。除了字面量私网/回环/云元数据与数字形主机名
+（`127.1`、`0x7f000001` 这类 libc 历史写法）之外，**每个域名每一跳都解析并校验全部
+IP**，再把连接钉到通过校验的地址上（`Host` + TLS SNI 仍用原域名）。因此不能用
+`HTTP_PROXY` 让代理替我们访问内网：这里固定 `trust_env=False`，不读系统代理/netrc。
 """
 from __future__ import annotations
 
 import ipaddress
 import os
 import re
+import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -91,10 +94,10 @@ def _looks_numeric_host(h: str) -> bool:
     `getaddrinfo` / `inet_aton` 会按 IPv4 的历史写法解析成 127.0.0.1 ——
     放过去等于把整条私网判定绕开。正常域名不会是纯数字或 0x 点分段。
     """
-    if h.isdigit():
-        return True
+    # IPv4 的历史写法允许 1–4 段（`127.1`）、十六进制整段（`0x7f000001`）
+    # 与八进制前导 0（`0177.0.0.1`）—— 只认"恰好 4 段"仍然漏。
     parts = h.split(".")
-    if len(parts) != 4:
+    if not 1 <= len(parts) <= 4:
         return False
     for p in parts:
         if not p:
@@ -110,9 +113,9 @@ def _looks_numeric_host(h: str) -> bool:
 def _is_private_host(host: str) -> bool:
     """主机名是否指向本机/内网/云元数据。
 
-    只做**字面判定**（主机名 + IP 字面量），不做 DNS 解析：解析后再连会有
-    DNS rebinding 的时间窗，真要堵住得在连接层校验。这里挡住的是最直接那条
-    ——「投喂一个内网地址，让服务器替我去访问它」。
+    只做**字面判定**（主机名 + IP 字面量）；域名解析后的校验与连接钉址在
+    `_resolve_public_hosts()` / `fetch()` 里做，不在本函数里做（测试与调用方
+    把它当纯函数用）。
     """
     h = (host or "").strip().lower().rstrip(".")
     if not h:
@@ -126,22 +129,83 @@ def _is_private_host(host: str) -> bool:
     except ValueError:
         # 域名：普通域名交给连接层；"数字形"主机名是绕过手法，直接拒。
         return _looks_numeric_host(h)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if any(ip in net for net in _EXTRA_NETS if ip.version == net.version):
         return True
     return (ip.is_private or ip.is_loopback or ip.is_link_local
             or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
 
 
-def _assert_public_url(url: str) -> None:
-    """只放行 http/https 且目标不是本机/内网（`fetch` 是本模块唯一的出网口）。"""
+def _resolve_public_hosts(host: str, port: int) -> list[str]:
+    """解析域名并校验**全部** A/AAAA；返回可连接的 IP 字符串列表。
+
+    公网域名可能同时解析出公网与内网地址（或一个域名在两次查询间变脸）——
+    只要有一条私有就整条拒绝；随后 `fetch()` 直接把连接钉到这里的解析结果，
+    因此两次 DNS 之间没有重绑定时间窗。
+    """
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if _is_private_host(host):
+            raise FeedError("拒绝抓取本机/内网地址：%s" % host,
+                            kind="fetch", retryable=False)
+        return [str(ip)]
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise FeedError("域名解析失败：%s（%s）" % (host, e),
+                        kind="fetch", retryable=False)
+    addrs: list[str] = []
+    for info in infos:
+        addr = str(info[4][0]).split("%", 1)[0]
+        if addr in addrs:
+            continue
+        if _is_private_host(addr):
+            raise FeedError("拒绝抓取本机/内网地址：%s → %s" % (host, addr),
+                            kind="fetch", retryable=False)
+        addrs.append(addr)
+    if not addrs:
+        raise FeedError("域名没有可用地址：%s" % host,
+                        kind="fetch", retryable=False)
+    return addrs
+
+
+def _validate_public_url(url: str) -> tuple[str, str, int, list[str]]:
+    """校验 scheme 与主机（含 DNS 解析结果），返回 `(host, ascii_host, port, addrs)`。"""
     p = urlparse(str(url or "").strip())
     scheme = (p.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise FeedError("只支持 http/https 链接，拒绝：%s" % (scheme or "(空 scheme)"),
                         kind="fetch", retryable=False)
-    if _is_private_host(p.hostname or ""):
-        raise FeedError("拒绝抓取本机/内网地址：%s" % (p.hostname or "(无主机名)"),
+    host = p.hostname or ""
+    if _is_private_host(host):
+        raise FeedError("拒绝抓取本机/内网地址：%s" % (host or "(无主机名)"),
                         kind="fetch", retryable=False)
+    try:
+        port = p.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        raise FeedError("端口不合法：%s" % url, kind="fetch", retryable=False)
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        ascii_host = str(ip)
+    else:
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            raise FeedError("主机名不合法：%s" % host, kind="fetch", retryable=False)
+    addrs = _resolve_public_hosts(ascii_host, port)
+    return host, ascii_host, port, addrs
+
+
+def _assert_public_url(url: str) -> None:
+    """只放行 http/https，且主机字面量与**解析出的全部 IP** 都不是本机/内网。"""
+    _validate_public_url(url)
 
 
 def fetch(url: str, *, timeout: float = 20.0, ua: str = DEFAULT_UA,
@@ -171,26 +235,59 @@ def fetch(url: str, *, timeout: float = 20.0, ua: str = DEFAULT_UA,
     try:
         # **不自动跟随重定向**：每一跳都重新校验目标。自动跟随等于把
         # 「公网 URL →302→ 内网地址」这条绕过路径直接敞开（经典 SSRF）。
+        # trust_env=False：不读 HTTP_PROXY —— 代理会替我们连目标，白名单
+        # 校验过的 IP 就失效了（且代理侧 DNS 可能与我们解析的不同）。
         with httpx.Client(timeout=timeout, follow_redirects=False,
-                          trust_env=True) as c:
+                          trust_env=False) as c:
             for _hop in range(_MAX_REDIRECTS + 1):
-                with c.stream("GET", url, headers=headers) as r:
-                    loc = r.headers.get("location")
-                    if int(r.status_code) in (301, 302, 303, 307, 308) and loc:
-                        url = urljoin(url, loc)
-                        _assert_public_url(url)
-                        continue
-                    chunks: list[bytes] = []
-                    got = 0
-                    for chunk in r.iter_bytes():
-                        chunks.append(chunk)
-                        got += len(chunk)
-                        if got > max_bytes:
-                            raise FeedError("响应超过 %d MB 上限，已中止" % (max_bytes // 1048576),
-                                            kind="fetch", retryable=False)
-                    return Fetched(url=str(r.url), status=int(r.status_code),
-                                   body=b"".join(chunks),
-                                   headers={k.lower(): v for k, v in r.headers.items()})
+                host, ascii_host, port, addrs = _validate_public_url(url)
+                u = httpx.URL(url)
+                # Host 头要带非默认端口；IPv6 字面量要加方括号。
+                host_header = ascii_host if ":" not in ascii_host else "[%s]" % ascii_host
+                if port != (443 if u.scheme == "https" else 80):
+                    host_header += ":%d" % port
+                last_err: Exception | None = None
+                answered = None
+                for addr in addrs:
+                    # 把连接钉在已校验的 IP 上；TLS 证书校验/SNI/Host 仍用原域名。
+                    try:
+                        with c.stream(
+                            "GET", u.copy_with(host=addr),
+                            headers={**headers, "Host": host_header},
+                            extensions={"sni_hostname": ascii_host},
+                        ) as r:
+                            loc = r.headers.get("location")
+                            status = int(r.status_code)
+                            if status in (301, 302, 303, 307, 308) and loc:
+                                answered = ("redirect", loc)
+                                break
+                            chunks: list[bytes] = []
+                            got = 0
+                            for chunk in r.iter_bytes():
+                                chunks.append(chunk)
+                                got += len(chunk)
+                                if got > max_bytes:
+                                    raise FeedError(
+                                        "响应超过 %d MB 上限，已中止" % (max_bytes // 1048576),
+                                        kind="fetch", retryable=False)
+                            answered = ("ok", status, b"".join(chunks),
+                                        {k.lower(): v for k, v in r.headers.items()})
+                            break
+                    except FeedError:
+                        raise
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                        last_err = e
+                    except httpx.TimeoutException:
+                        # 已连上但读超时：不换 IP 重试（再等一轮也只是更慢），
+                        # 交给外层统一包成可重试的 FeedError。
+                        raise
+                if answered is None:
+                    raise last_err or RuntimeError("没有可用地址")
+                if answered[0] == "redirect":
+                    url = urljoin(url, answered[1])
+                    continue
+                _, status, body, resp_headers = answered
+                return Fetched(url=url, status=status, body=body, headers=resp_headers)
             raise FeedError("重定向次数超过 %d 次，已中止" % _MAX_REDIRECTS,
                             kind="fetch", retryable=False)
     except FeedError:
@@ -354,9 +451,24 @@ def localize_html_images(html: bytes, *, page_url: str, put_bytes,
                 warns.append("图片下载失败（HTTP %s）：%s" % (f.status, u[:70]))
         except Exception as e:              # noqa: BLE001 —— 单张失败不阻断整篇
             warns.append("图片下载失败：%s（%s）" % (u[:50], str(e)[:60]))
-    out = html
-    for u, rel in mapping.items():
-        out = out.replace(u.encode("utf-8"), rel.encode("utf-8"))
+    # **只替换 `<img src>` 那一段**（2026-12-08 修）：此前对整篇 HTML 做
+    # `bytes.replace(u, rel)`，而 `u` 是**没有长度下限**的相对 src —— 本地另存页
+    # 里 `<img src="1">` / `src="a"` 很常见（导出工具按序号命名），一次替换会把
+    # 正文里的所有数字 `1`、`<script>` 里的 JSON 全部改掉，抽出来的 markdown
+    # 直接是垃圾，而质量自评也不会发现（它基于同一份被改坏的 HTML）。
+    def _sub(m):
+        raw = m.group(1).decode("utf-8", "replace")
+        rel = mapping.get(raw)
+        if rel is None:
+            return m.group(0)
+        # `html` 是 bytes，回调必须返回 bytes
+        relb = rel.encode("utf-8")
+        g0 = m.group(0)
+        s, e = m.span(1)
+        rs, re_ = s - m.start(), e - m.start()
+        return g0[:rs] + relb + g0[re_:]
+
+    out = _HTML_IMG_RE.sub(_sub, html)
     return out, len(mapping), warns
 
 

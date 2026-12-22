@@ -400,3 +400,21 @@ def test_ingest_自有来源仍标native(project_settings, embedder,
     finally:
         conn.close()
 
+
+def test_rebuild_不清不可重建的投影():
+    """`--rebuild` 是修复手段，不能顺手毁掉 memory/distilled/wiki 投影。
+
+    这三类没有重建入口（会话投影能靠重灌恢复，它们不能）。而 `units` 是
+    AUTOINCREMENT：删了重灌 id 更大 ⇒ `unit_values`（⭐ 加权 / 归档状态）与
+    `unit_feedback` 全部变永久孤儿，且全仓没有孤儿清理。
+    """
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "agentmemhub" / "rag"
+           / "ingest.py").read_text(encoding="utf-8")
+    assert 'idx.execute("DELETE FROM units")' not in src, \
+        "rebuild 不能裸删整张 units"
+    assert "DELETE FROM units WHERE source NOT IN" in src
+    assert "role<>'distilled'" in src
+    # 向量表要按 write.order 逐个 drop（只 drop active 会留旧 rowid 的向量）
+    assert "for mid in settings.write_order:" in src

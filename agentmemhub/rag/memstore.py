@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 
 import sqlite3
 import time
@@ -20,7 +21,8 @@ from typing import Sequence
 from .config import Settings
 from .embedder import Embedder
 from .ingest import (
-    encode_for_write, ensure_vec_table, open_index, put_vecs, write_models)
+    encode_for_write, ensure_bridge_schema, ensure_vec_table, open_index,
+    put_vecs, write_models)
 from .runtime import get_active_embedder
 
 MEMSTORE_SCHEMA = """
@@ -111,6 +113,7 @@ def save_memory(
     spec = settings.active_spec
     try:
         ensure_memstore_schema(conn)
+        ensure_bridge_schema(conn)
         # 向量表要对**每个**配置模型都在（不只 active）：只写 active 会让其余
         # 模型永久缺这一行，多模型召回静默少一路通道。
         for _s in write_models(settings):
@@ -125,17 +128,20 @@ def save_memory(
         # 其余模型的向量：单条写入也必须写全 —— `ingest --model` 的候选来自源库
         # events，补不上 units 里的行，只有整表 reembed 能补（代价 19 分钟）。
         multi = encode_for_write(settings, [text])
+        from agentmemhub.memory_identity import canonical_hash
+        mem_hash = canonical_hash(text)
         ts = int(ts if ts is not None else time.time())
         with conn:  # 单事务：units+vec 原子落库
+            conn.execute("BEGIN IMMEDIATE")
             seq = conn.execute(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM units"
                 " WHERE source='memory' AND conversation_id='mcp'").fetchone()[0]
             cur = conn.execute(
                 "INSERT INTO units(source, conversation_id, seq, role, turn_key,"
-                " src_id, time, title, text, chars, updated_at)"
-                " VALUES('memory','mcp',?,?,'mcp',?,?,?,?,?,?)",
+                " src_id, time, title, text, chars, updated_at, memory_hash)"
+                " VALUES('memory','mcp',?,?,'mcp',?,?,?,?,?,?,?)",
                 (seq, "user", src_id, ts, title or "记忆", text, len(text),
-                 int(time.time())))
+                 int(time.time()), mem_hash))
             put_vecs(conn, cur.lastrowid,
                      [(spec, vec)] + [(s, vs[0]) for s, vs in multi])
         ensure_base_value(conn, cur.lastrowid, BASE_VALUE_AGENT_WRITE)
@@ -150,16 +156,31 @@ def set_manual_value(
     value: float | None,
     *,
     ts: int | None = None,
+    commit: bool = True,
+    ensure: bool = True,
 ) -> dict:
     """用户手动加权：直接锁定该记忆的价值分（优先于自动聚合，且不随时间衰减）。
 
     value=None 表示清除手动设定，回到自动聚合值。越界值钳制到 [0,1]。
+
+    ⚠️ `commit=False` 是给**多步操作**用的：归档 = 召回层（本函数）+ wiki 层
+    （`distilled_memories.wiki_ignore_at`）两条 UPDATE，必须**一起成功或一起回滚**。
+    此前本函数内部自带 `with conn:` 会立即提交，于是 wiki 层失败时留下"召回已退、
+    wiki 没退"的半状态 —— 正是 `memory-lifecycle.md` §11.5 那个坑的翻版。
+    默认 True 保持既有调用方（面板 ⭐ / CLI weight）语义不变。
+
+    ⚠️ `ensure=False` 也是给多步操作用的：`ensure_memstore_schema()` 里有
+    `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE`，而 **DDL 会隐式提交**当前事务，
+    把调用方的 `SAVEPOINT` 一起冲掉（实测 `no such savepoint`）。调用方若已
+    提前迁移过 schema，就传 False。
     """
-    ensure_memstore_schema(conn)
+    if ensure:
+        ensure_memstore_schema(conn)
     if not conn.execute("SELECT 1 FROM units WHERE id=?", (unit_id,)).fetchone():
         raise KeyError(f"unit 不存在: {unit_id}")
     now = int(ts if ts is not None else time.time())
-    with conn:
+
+    def _apply() -> None:
         row = conn.execute(
             "SELECT value, r_human, priority FROM unit_values WHERE unit_id=?",
             (unit_id,)).fetchone()
@@ -170,7 +191,8 @@ def set_manual_value(
                                 (unit_id,)).fetchone()
             base = (BASE_VALUE_DISTILLED if role and role[0] == "distilled"
                     else BASE_VALUE_AGENT_WRITE)
-            base = value if value is not None else base
+            if value is not None:
+                base = min(max(float(value), 0.0), 1.0)   # 首次建值也要钳制
             conn.execute(
                 "INSERT INTO unit_values(unit_id, value, r_human, priority,"
                 " manual_value, updated_at) VALUES(?,?,NULL,?,?,?)",
@@ -184,6 +206,12 @@ def set_manual_value(
             conn.execute(
                 "UPDATE unit_values SET manual_value=?, priority=MAX(priority,?),"
                 " updated_at=? WHERE unit_id=?", (v, v, now, unit_id))
+
+    if commit:
+        with conn:
+            _apply()
+    else:
+        _apply()          # 调用方负责提交（它还有别的 UPDATE 要一起落）
     final = conn.execute(
         "SELECT COALESCE(manual_value, value) FROM unit_values WHERE unit_id=?",
         (unit_id,)).fetchone()[0]
@@ -328,8 +356,11 @@ class ValueStore:
                 f"SELECT unit_id, {col} FROM unit_values WHERE unit_id IN ({marks})",
                 ids).fetchall()
             return {r[0]: r[1] for r in rows}
-        except sqlite3.OperationalError:
-            return {}  # 值表未建（引擎全新状态）→ 中性
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return {}             # 值表未建（引擎全新状态）才是中性
+            logging.getLogger("asrag.memstore").warning("读取价值表失败：%s", e)
+            raise                 # 锁/IO 错误不能悄悄降级成“没有低价值过滤”
         finally:
             conn.close()
 
@@ -345,8 +376,11 @@ class ValueStore:
                 f"SELECT unit_id FROM unit_values WHERE unit_id IN ({marks})"
                 " AND manual_value IS NOT NULL", ids).fetchall()
             return {r[0] for r in rows}
-        except sqlite3.OperationalError:
-            return set()
+        except sqlite3.OperationalError as e:
+            if "no such table" in str(e).lower():
+                return set()
+            logging.getLogger("asrag.memstore").warning("读取手动加权失败：%s", e)
+            raise
         finally:
             conn.close()
 

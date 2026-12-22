@@ -31,10 +31,18 @@ def test_build_curl_cmd(fm):
 
 
 def test_registry_entry_shape(fm):
-    e = fm.registry_entry("m1", 768, "Xenova/m1")
-    assert e["path"] == "models/m1"
-    assert e["dim"] == 768 and e["pooling"] == "cls" and e["quantized"]
-    assert e["queryPrefix"] == ""
+    """登记项形状改由 `config_write.model_entry` 提供（2026-12-13 起写 yaml）。
+
+    脚本本身不再拼注册项 —— 写 yaml 的职责收在 `config_write` 一处，
+    这样"字段名/顺序与既有段对齐"只有一份实现（此前 `fetch_model` 写
+    `models.json`、`rag.config` 读 yaml，两份注册表会互相盖过）。
+    """
+    from agentmemhub import config_write
+
+    rows = dict(config_write.model_entry(path="models/m1", dim=768, repo="Xenova/m1"))
+    assert rows["path"] == "models/m1"
+    assert rows["dim"] == "768" and rows["pooling"] == "cls" and rows["quantized"] == "true"
+    assert rows["queryPrefix"] == '""', "空串要加引号，否则读回来是 null"
 
 
 def test_core_files_cover_minimal_transformers_set(fm):

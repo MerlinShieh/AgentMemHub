@@ -25,6 +25,7 @@
 之后启动演示面板（另开端口，别动真实实例）：
 
     $env:AGENTMEMHUB_CONFIG = "demo/config.yaml"
+    $env:AGENTMEMHUB_LOG_DIR = "demo/data/logs"
     $env:AGENTMEMHUB_PORT = "8090"
     python -m agentmemhub serve --no-open --port 8090
 """
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -401,7 +403,7 @@ CREATE TABLE IF NOT EXISTS distilled_memories (
   slice_key TEXT, turn_key TEXT, type TEXT, topic TEXT, content TEXT,
   confidence TEXT, status TEXT, dedup_of INTEGER, content_hash TEXT,
   prompt_ver TEXT, model TEXT, merged_from_json TEXT, created_at INTEGER,
-  wiki_ignore_at INTEGER
+  wiki_ignore_at INTEGER, source_session_id TEXT, expires_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS distill_hashes (
   source TEXT, conversation_id TEXT, slice_key TEXT, content_hash TEXT,
@@ -568,6 +570,10 @@ def build_index_db(path: Path, conv_meta: dict) -> None:
 
     conn.execute("INSERT OR REPLACE INTO ingest_meta(key, value) VALUES(?,?)",
                  ("last_ingest_at", str(BASE_TS)))
+    # 4.0 的「记忆库健康」页会检查 units_fts；只造 units 没有 FTS 会显示
+    # 「全文检索会退化为 LIKE 兜底」。直接复用正式代码的幂等建表/回填入口。
+    from agentmemhub.rag.search import ensure_search_schema
+    ensure_search_schema(conn)
     conn.commit()
     conn.close()
 
@@ -642,6 +648,10 @@ CONFIG_YAML = """# 演示用配置（仅供 README 截图 / 本地演示，与�
 data_dir: demo/data
 db_path: demo/data/agentmemhub.db
 
+ingest:
+  # 演示只读查看；保持默认关闭，避免误从本机真实 Agent 目录采集数据。
+  enabled: false
+
 web:
   port: 8090
 
@@ -649,6 +659,22 @@ llm:
   endpoint: "https://api.example.invalid/chat/completions"
   api_key: ""
   model: "deepseek-v4.1-flash"
+
+rag:
+  # 4.0 起模型注册表并入统一配置（旧的 models.json 不再读取）。
+  models:
+    bge-small-zh-v1.5:
+      path: models/bge-small-zh-v1.5
+      dim: 512
+      pooling: cls
+      normalize: true
+      quantized: true
+      maxTokens: 512
+      language: zh
+      queryPrefix: ""
+      family: bge
+      source: Xenova/bge-small-zh-v1.5
+  active: bge-small-zh-v1.5
 
 distillation:
   direct_bucket: daily
@@ -688,11 +714,19 @@ def main(argv: list[str]) -> int:
     build_materials(data / "materials.db", data / "feed_store", wiki / "out_feed")
     (DEMO / "config.yaml").write_text(CONFIG_YAML, encoding="utf-8")
 
+    # 按 demo 配置给 units 补上向量，否则「检索记忆」的向量覆盖率是 0%。
+    # 这里只操作 demo/data/session_rag.db：环境变量必须在 config.config() 之前设。
+    os.environ["AGENTMEMHUB_CONFIG"] = str(DEMO / "config.yaml")
+    os.environ.setdefault("AGENTMEMHUB_LOG_DIR", str(data / "logs"))
+    from agentmemhub import rag_bridge
+    vec = rag_bridge.rebuild_embeddings("repair")
+    print("· 向量 … %d 条" % vec.get("updated", 0))
+
     # 操作日志：面板「操作日志」视图读 logs/ 下的结构化日志
     log = data / "logs" / "ops.log"
     lines = []
     for i, (ev, msg) in enumerate([
-        ("ingest", "采集入库完成：6 个会话 / 58 条事件"),
+        ("ingest", "采集入库完成：6 个会话 / 43 条事件"),
         ("distill", "记忆蒸馏完成：19 条记忆，去重后 18 条"),
         ("wiki_update", "增量更新完成：L1 6 页 / L2 9 页"),
         ("feed_add", "投喂完成：Markdown 方言兼容性说明"),
@@ -706,6 +740,7 @@ def main(argv: list[str]) -> int:
     print("\n完成。演示数据在 %s" % DEMO)
     print("启动演示面板：")
     print('  $env:AGENTMEMHUB_CONFIG = "demo/config.yaml"')
+    print('  $env:AGENTMEMHUB_LOG_DIR = "demo/data/logs"')
     print('  .venv\\Scripts\\python.exe -m agentmemhub serve --no-open --port 8090')
     return 0
 

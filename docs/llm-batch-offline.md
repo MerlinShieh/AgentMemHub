@@ -189,7 +189,7 @@ BatchJob
    因为后来发现"离线 vs 实时"该按**触发场景**分，而不是按 L2 阶段分
 5. ⚠️ **假 uploader 打通闭环还没固化成 e2e 测试** —— 目前三段式由单测覆盖
    （`test_llm_batch.py` / `test_wiki_batch.py` / `test_wiki_scripts.py`），
-   端到端假通道**仍是 M6 待办**
+   端到端假通道**已随 M6 固化**（`tests/test_offline_e2e.py`，3 条，全程不发真请求）
 
 ---
 
@@ -298,10 +298,10 @@ BatchJob
 | linkfix 扫描**隐藏目录** | 漏修 252 条死链 | `.bak_*` / `.tmp_*` 里的旧同名页面让它误判"链接能解析"，而 Obsidian 忽略这些目录 → 口径不一致。修法：跳过 `.` 开头的目录分量 |
 | `os.kill(pid, 0)` 判进程存活 | **跑测试时 pytest 把自己杀了**（整条命令无输出、exit 1） | Windows 上那是 `TerminateProcess`（杀掉对方，不是探测）。修法：只按时间戳判锁陈旧 |
 
-### 8.5 还没做的（M6 待办）
+### 8.5 M6 收尾项（**均已做，2026-10-04**）
 
-- **假 uploader 的端到端测试**（原计划要求"e2e 全用 fake uploader"）——
-  目前三段式由单测覆盖，缺一条端到端假通道；
-- **`repair_model` 兜底**：离线回读只做 `extract_json()`，而实时路有本地模型修复
-  ——实时能救回的 ` ```json ` 围栏，离线会退化成"成员各自成页"；
-- 其余见 [`batch-offline-plan.md`](batch-offline-plan.md) §17.5 与里程碑 M6。
+- ~~**假 uploader 的端到端测试**~~ → 已固化为 `tests/test_offline_e2e.py`（3 条，
+  全程不发真请求）；
+- ~~**`repair_model` 兜底**~~ → 已接：`repair_broken_results()` + `wiki.batch.max_repair`
+  （坏 JSON 不再退化成"成员各自成页"）；
+- 其余验收见 [`batch-offline-plan.md`](batch-offline-plan.md) §17.5 与里程碑 M6（✅ 完成）。

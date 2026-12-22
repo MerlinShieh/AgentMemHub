@@ -83,22 +83,6 @@ def fetch(repo: str, model_dir: Path, base: str, proxy: str | None) -> list[tupl
     return results
 
 
-def registry_entry(model_id: str, dim: int, repo: str,
-                   quantized: bool = True) -> dict:
-    return {
-        "path": f"models/{model_id}",
-        "dim": dim,
-        "pooling": "cls",
-        "normalize": True,
-        "quantized": quantized,
-        "maxTokens": 512,
-        "language": "zh",
-        "queryPrefix": "",
-        "source": f"{repo} (HF, quantized ONNX)",
-        "verified": "",
-    }
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="下载 ONNX 嵌入模型到 models/")
     ap.add_argument("repo", help="HF repo id，如 Xenova/bge-base-zh-v1.5")
@@ -130,15 +114,27 @@ def main(argv: list[str] | None = None) -> int:
     if got != dim:
         print(f"冒烟失败：config 声明 dim={dim} 实测 {got}", file=sys.stderr)
         return 2
-    entry = registry_entry(model_id, dim, args.repo)
-    entry["verified"] = f"smoke ok dim={dim}"
-    reg_file = PROJECT_ROOT / "models.json"
-    reg = json.loads(reg_file.read_text(encoding="utf-8"))
-    reg["models"][model_id] = entry
-    reg_file.write_text(json.dumps(reg, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
+    # 注册进**用户那份 yaml** 的 rag.models 段（2026-12-13 起不再写 models.json）。
+    # 理由：models.json 是第二份配置、第二个读取点，曾导致"改了 yaml 却不生效"
+    # 与"模型列表里没有刚下载的模型"两类问题；现在只有一个注册表。
+    from agentmemhub import config_write as cfgw
+
+    rows = cfgw.model_entry(path=f"models/{model_id}", dim=dim, repo=args.repo,
+                            verified=f"smoke ok dim={dim}")
+    try:
+        res = cfgw.add_model(model_id, rows,
+                             comment="由 scripts/fetch_model.py 自动登记，可手改")
+    except cfgw.ConfigWriteError as e:
+        if "已存在" in str(e):
+            print(json.dumps({"registered": False, "model": model_id, "dim": dim,
+                              "note": "rag.models 里已存在，配置未改动"},
+                             ensure_ascii=False, indent=2))
+            return 0
+        raise
     print(json.dumps({"registered": model_id, "dim": dim, "files": sizes,
-                      "note": "models.json 已登记；reembed --model 建向量后改 active 即切换"},
+                      "config": res["file"], "line": res["line"],
+                      "note": "已写入 rag.models；reembed --model 建向量后"
+                              "改 rag.active 即切换"},
                      ensure_ascii=False, indent=2))
     return 0
 

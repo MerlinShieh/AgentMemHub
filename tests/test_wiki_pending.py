@@ -193,3 +193,43 @@ def test_缺少manifest时给出明确错误(tmp_path):
     wm.manifest_path(l1, "l1").unlink()
     r = wiki_pending.pending(l1_dir=l1, db=str(db))
     assert "manifest" in r["error"]
+
+
+def _make_changed(db):
+    """让已在基线里的 id=1 内容变化 → diff 把它归为 changed。"""
+    conn = _sqlite3.connect(db)
+    conn.execute("UPDATE distilled_memories SET content=? WHERE id=1",
+                 ("内容1 已改写，页面仍引用旧版本",))
+    conn.commit()
+    conn.close()
+
+
+def test_待更新明细区分added与changed(tmp_path):
+    db, l1 = _mk(tmp_path, 3)
+    _make_changed(db)
+    r = wiki_pending.pending(l1_dir=l1, db=str(db))
+    by_id = {it["id"]: it["pending_kind"] for it in r["items"]}
+    assert by_id == {1: "changed", 3: "added"}
+
+
+def test_changed硬删整批拒绝且manifest不动(tmp_path):
+    db, l1 = _mk(tmp_path, 3)
+    _make_changed(db)
+    mf = wm.manifest_path(l1, "l1")
+    before = mf.read_bytes()
+    r = wiki_pending.drop(ids=[1, 3], mode="hard", confirm=True,
+                          l1_dir=l1, db=str(db))
+    assert r["dropped"] == 0 and r.get("error")
+    assert r["rejected"][0]["pending_kind"] == "changed"
+    assert _count(db, 1) == 1 and _count(db, 3) == 1
+    assert mf.read_bytes() == before
+
+
+def test_changed软删允许但会如实触发重编(tmp_path):
+    db, l1 = _mk(tmp_path, 3)
+    _make_changed(db)
+    r = wiki_pending.drop(ids=[1], mode="soft", l1_dir=l1, db=str(db))
+    assert r["dropped"] == 1
+    a = wiki.align(l1, "l1", db=str(db))
+    assert a["needs_recompile"] is True
+    assert a["stages"]["l1"]["removed_total"] >= 1

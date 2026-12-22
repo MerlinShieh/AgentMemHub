@@ -26,7 +26,11 @@ def get_embedder(spec: ModelSpec, *, batch_size: int | None = None,
     bucketing = bool(emb_cfg.get("bucketing", True))
     caps = emb_cfg.get("bucket_caps") or [64, 128, 256, 384]
     threads = int(emb_cfg.get("intra_op_threads") or 0)
-    key = (spec.id, spec.dim, spec.quantized, bs, bucketing, tuple(caps), threads)
+    # 同 id 可被重配到另一目录（CLI 长进程/测试）；不把绝对路径放进 key
+    # 会复用上一份模型权重。其它会影响模型文件的字段也一并列入。
+    key = (spec.id, str(spec.path.resolve()), spec.dim, spec.quantized,
+           spec.pooling, spec.max_tokens, spec.query_prefix, spec.passage_prefix,
+           bs, bucketing, tuple(caps), threads)
     with _LOCK:
         emb = _CACHE.get(key)
         if emb is None:

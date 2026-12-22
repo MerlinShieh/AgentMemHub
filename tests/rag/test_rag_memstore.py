@@ -287,7 +287,7 @@ def test_manual_value_no_decay_in_boost(project_settings):
     values = {11: 0.9, 22: 0.9}
     out, _ = apply_value_boost(rel, meta, values, now=_t.time(),
                                no_decay={11})
-    # 11（手动）：拿满 boost；22（自动）：被 30 天半衰期衰到接近 0
+    # 11（手动）：拿满 boost；22（自动）：epoch=1 足够老，被半衰期衰减到接近 0
     assert out[11] - 0.5 > 0.25
     assert out[22] - 0.5 < 0.05
 

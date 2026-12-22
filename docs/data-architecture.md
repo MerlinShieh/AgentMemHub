@@ -34,6 +34,14 @@
 │    状态生命周期：new → similar → merged/duplicate                          │
 │  distill_hashes（蒸馏幂等登记）                                            │
 └──────────────┬────────────────────────────────────────────────────────────┘
+               │ 旁路：召回命中统计（只记事实，不参与召回）
+               ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│ ③′ 命中统计库 database/recall_hits.db（独立文件，2026-11-07 起）            │
+│    unit_recall_stats（unit_id / hit_count / first_hit_at / last_hit_at）   │
+│    埋点 = hybrid_search 出口的**最终命中**；供 `agentmemhub stale` 报表      │
+└───────────────────────────────────────────────────────────────────────────┘
+```
                │ ⑤ wiki 编译（两级 LLM，输入 = status IN new/similar）
                ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
@@ -56,13 +64,16 @@ MemOS 上游已于 v2.8 彻底移除（vendored `memOS/` 目录、`agentmemhub.m
 
 | 生产线 | 触发 | 加工方式 | 落表 |
 |---|---|---|---|
-| **A. 离线记忆蒸馏**（主） | `agentmemhub distill`（源库有新会话即增量） | **LLM 提炼**：会话事件 → 分片 → 提炼 → S3 跨会话去重 → S4 投影 | `distilled_memories`（new）+ units dst_ 投影 |
-| **B. Agent 在线直写** | MCP `memory_save`（每写一条） | **不经 LLM**——内容已是记忆形态；脱敏兜底 + 指纹幂等 + 落表即补分/投影 | `distilled_memories`（new）+ 手写投影 + dst_ 投影 |
+| **A. 离线记忆蒸馏**（**可选**：采集默认关闭，见下） | `agentmemhub distill`（源库有新会话即增量） | **LLM 提炼**：会话事件 → 分片 → 提炼 → S3 跨会话去重 → S4 投影 | `distilled_memories`（new）+ units dst_ 投影 |
+| **B. Agent 在线直写**（**当前主线**） | MCP `memory_save`（每写一条） | **不经 LLM**——内容已是记忆形态；脱敏兜底 + 指纹幂等 + 落表即补分/投影 | `distilled_memories`（new）+ 手写投影 + dst_ 投影 |
 | **C. 历史补账** | `wiki --action backfill-manual`（幂等） | 同 B，把 B 通道上线前的存量手写记忆落账 | 同 B |
 
-两条活跃来源（A 离线批量、B 在线零散）在蒸馏表汇合——**蒸馏表是记忆实体的
-统一账本**，wiki 编译与记忆报表都以它为输入。统一会话管道是**持续增量**的
-（新会话不断被各 harness 产生并摄取），"离线"指加工方式，不是一次性。
+两条活跃来源在蒸馏表汇合——**蒸馏表是记忆实体的统一账本**，wiki 编译与记忆报表
+都以它为输入。**2026-12 起 A 降为可选**：采集总闸 `ingest.enabled` 默认 `false`，
+关掉后 A 没有输入，B 单独支撑整条链路（wiki / 召回 / 面板只读蒸馏表，照常工作）——
+这正是 L1 编译单位从「按会话」变成「按项目桶」的前提。采集开启时统一会话管道
+仍是**持续增量**的（新会话不断被各 harness 产生并摄取），"离线"指加工方式，
+不是一次性。
 
 ---
 
@@ -75,7 +86,7 @@ MemOS 上游已于 v2.8 彻底移除（vendored `memOS/` 目录、`agentmemhub.m
 | **memory_exclusions**（源库） | 会话/轮次排除与 Tombstone | 面板删除、排除操作 | 摄取与蒸馏的防回流过滤 |
 | **units**（索引库） | **唯一召回投影面** | 三层：ingest 消息投影 / 蒸馏 dst_ 投影 / memory_save 手写投影 / **wiki 页面投影** | **六路通道召回**（§4）；面板 src_id 锚定位 |
 | **unit_values**（索引库） | ⭐ 值与 👍👎 反馈 | 来源初始分（0.3/0.6）+ importance 精调 + 反馈演化 | 召回排序加权；面板 ⭐ |
-| **distilled_memories**（索引库） | **记忆实体账本**（类型/主题/置信度/生命周期） | 生产线 A/B/C | **wiki 编译唯一输入**；面板蒸馏路；S3 去重池；dst_ 投影源 |
+| **distilled_memories**（索引库） | **记忆实体账本**（类型/主题/置信度/生命周期/TTL，`expires_at`） | 生产线 A/B/C | **wiki 编译唯一输入**；面板蒸馏路；S3 去重池；dst_ 投影源 |
 | **distill_hashes**（索引库） | 蒸馏幂等登记 | save_memories | 蒸馏断点续跑 |
 | **manifest_l1/l2.json**（wiki 目录） | 编译基线：输入 id → 内容指纹 + 会话归属 | 两级编译收尾自动写 | align / 增量 update / 触发器 |
 | **failures.jsonl**（wiki 目录） | 编译失败清单（跨轮累积） | 编译失败记录 + 销账 | retry 补跑、needs_manual 提示 |
@@ -88,7 +99,8 @@ MemOS 上游已于 v2.8 彻底移除（vendored `memOS/` 目录、`agentmemhub.m
 **一张图记住所有 ID**（以一条 Agent 直写记忆为例）：
 
 ```
-MCP memory_save(content="…", importance="high", type="lesson")
+MCP memory_save(content="…", importance="high", type="lesson",
+                source_session_id="dsh:session-…")
   │
   ├─ tid = _trace_id(content, ts)          ← AgentMemHub 计算：'mcp_<hash>'
   │    ├─ 返回给调用方（trace_id）           ← memory_score 靠它定位
@@ -100,6 +112,8 @@ MCP memory_save(content="…", importance="high", type="lesson")
   │    └─ 蒸馏表 distilled_memories（save_direct_memory）：
   │          slice_key = 'mcp:<tid 去 mcp_ 前缀>'   ← wiki/面板关联锚
   │          content_hash = fingerprint(content)    ← 内容指纹 sha256[:16]（规范化后）
+  │          conversation_id = '<项目编码>'          ← 按项目分桶（wiki L1 切分单位）
+  │          source_session_id = 'dsh:<会话 ID>'    ← 真实来源会话（只做溯源）
   │          status = 'new'，type/importance 随参数
   │
   └─ 投影（S4/直写补投影）：
@@ -112,7 +126,8 @@ MCP memory_save(content="…", importance="high", type="lesson")
 | ID / 锚 | 生成者 | 存储位置 | 用途 | ⚠️ 易错点 |
 |---|---|---|---|---|
 | `session_uid` | 源库 ingest | conversations.session_uid | 全局会话唯一 id，面板双向跳转 | 与 (source, conversation_id) 1:1 |
-| `conversation_id` | 各 harness | 源库 + 蒸馏表 + units | 会话标识 | 直写记忆固定为 `'direct'`（source='mcp'） |
+| `conversation_id` | 各 harness | 源库 + 蒸馏表 + units | 会话标识 | 直写记忆是**按项目分桶**的项目编码（`--D-work-AgentMemHub--`，source='mcp'），**不代表真实会话**——真实会话见 `source_session_id` 一行。2026-11-14 之前是 `direct-YYYY-MM-DD` 按日分桶，历史数据已迁移 |
+| `source_session_id` | 调用方传入 / MCP 服务端推断 | distilled_memories.source_session_id | **真实来源会话**（`dsh:<会话 ID>`）溯源；面板/CLI 可查"这条记忆从哪个会话写出来的" | **只做标签**：不参与分组、不参与召回排序。**别拿它顶掉 `conversation_id`**——那会让直写记忆重新挤回少数大会话，wiki L1 整批重编（实测近 30 倍放大）。历史记忆（改造前写入）该列为 NULL，**无法回填**（当初没记，数据不存在） |
 | `tid`（trace id） | `_trace_id(content, ts)` | 返回值；引擎 **legacy_id**；蒸馏表 slice_key 前缀 | memory_score 定位；面板去重关联 | **引擎的 units.src_id 不是 tid**，是内容锚 |
 | `units.src_id`（手写层） | `content_anchor(text)` | units.src_id（`'mcp_<sha256(原始内容)[:16]>'`） | 引擎幂等（同内容不重投影）；**召回侧的双投影去重也用它** | **不能假定它与 `content_hash` 相同**——它用**原始**内容算哈希，而 `content_hash`（`fingerprint`）用**规范化后**内容（去空行 + 每行 strip）。两者只在"入库未改动内容"时一致（实测 114 条直写单元里 **11 条因 `sanitize.redact` 改动内容而分叉**）|
 | `units.legacy_id` | save_memory_trace（存传入 tid） | units.legacy_id | trace id 的引擎侧真身 | **面板去重 / 直写关联的唯一正确锚** |
@@ -174,7 +189,7 @@ MCP memory_save(content="…", importance="high", type="lesson")
 |---|---|---|
 | ① 通道并行检索 | 六路各自取 `candidate_k` 条 | 异质信号独立取候选，互不干扰 |
 | ② RRF 融合 | `relevance = best_channel_score + 0.4·Σ 1/(60+rank)` | 多通道一致命中 = 更强证据 |
-| ③ value 加权 | ≤0.3 有界 boost + 30 天半衰期（`rag/ext.py`） | 用户反馈演化值参与排序 |
+| ③ value 加权 | ≤0.3 有界 boost + **180 天半衰期、90 天保鲜期**（`rag/ext.py`，2026-11-07 M1 起） | 用户反馈演化值参与排序 |
 | ④ 相对阈值 | `threshold_filter`（非页面，`0.2×top`） | **页面必须豁免**——页面 rel 天然低一个量级，否则被系统性误杀 |
 | ⑤ 页面准入 | `apply_page_policy`：高分优先 + 低分字面兜底 + 席位 | 分数与证据都只在各自区间有效（§4.2/§4.4） |
 | ⑥ 多样性限席 | 会话轨迹限席；页面/记忆各自独立成席 | 防同一会话刷屏 |
@@ -482,7 +497,15 @@ L1 页面**不进召回面**（只作下钻）：实测 L2 覆盖了 98.7% 的 L
 | 0.4 | Agent 直写 + importance=low | 同上 |
 | 0.3 | 离线蒸馏来源初始分（默认中等，靠使用升降） | _project_one（source≠'mcp'） |
 
-- 初始分之后由**真实使用**演化：召回命中、👍👎（`unit_values`），**无 LLM 评分**
+- 初始分之后由**真实使用**演化：👍👎（`unit_values`），**无 LLM 评分**
+  - ⚠️ **更正（2026-11-07）**：本行原写"召回命中"参与演化 —— **当时并未实现**，
+    引擎里根本没有 per-memory 的命中记录（`hybrid_search` 只在日志里留
+    `fused_ids`，出不了「某条记忆是否被用过」）。现状：命中事实**已开始记录**
+    （`recall_hits.db`，见 §0 架构图 ③′），但**尚未回灌 `unit_values`** ——
+    当前只服务 `stale` 报表（M3.1 起，候选清单还按 `manual_value` 排除已归档/
+    已加权条目，并为每条打 `tier`），**不改变排序**。要让它参与演化，需先定口径
+    （命中即加分？还是只做"零命中"的降权信号？）并防"被高频召回 → 分更高 →
+    更容易被召回"的正反馈自激。
 - ⚠️ 投影初始分曾写死 0.3，把 Agent 主动记忆系统性低估——已改为按来源区分
   （`_project_one`：source='mcp' → `BASE_VALUE_AGENT_WRITE`）
 - `backfill_base_values`：老数据自愈（幂等，已有记录不触碰）
@@ -502,6 +525,17 @@ new ──(S3 投影时相似 0.80~0.92)──→ similar（保留，打标互�
 - **wiki 编译输入 = `status IN ('new','similar')`**；merged/duplicate 是被蒸馏
   过程淘汰/吸收的归档，不进 wiki 也不在面板默认视图显示
 - 归档条目内容复现时会**复活**为 new（save_memories / save_direct_memory 均有）
+- **另一条维度是「人工归档」**，与 `status` 无关：`wiki_ignore_at`（编译退场）
+  + `unit_values.manual_value = 0`（召回退场），**双层都可逆**。M2 的冲突处置
+  （`superseded`）与 M3 的生命周期归档走的是同一条底层路径
+  （`conflicts.archive_unit()`）。M3.1 起，归档条目**也不再出现在 `stale` 候选里**
+  —— 否则会让人重复确认一件做过的事。
+- **TTL 显式过期**（2026-12-13，P1b）：`distilled_memories.expires_at`（epoch 秒；`0` / `NULL` =
+  永不过期，上限 3650 天）。到期**退出召回 + wiki 编译输入**：`expire_units()` 收掉
+  `units` 的双投影（`dst_` / `mcp_`），`_pending_projection` / `wiki_compile` /
+  `wiki_manifest` 同一口径过滤；账本不删、`status` 不变，可续期 / 取消过期。
+  面板「过期」列 + 「含过期」筛选 + `POST /api/memories/{mid}/expire`。设计细节见
+  [`memory-lifecycle.md`](memory-lifecycle.md) §15。
 
 ---
 
@@ -515,7 +549,7 @@ new ──(S3 投影时相似 0.80~0.92)──→ similar（保留，打标互�
 ```
 
 - **域**：LLM 对全部 L1 页标题的主题聚类（约束 `dmin–dmax`，默认 20–60，
-  当前 20 个）。**全量跑时生成、暂时固定**；增量只往现有域放（放不下的进
+  当前 **25 个**）。**全量跑时生成、暂时固定**；增量只往现有域放（放不下的进
   "待整理"，积累过多触发全量归域重建）
 - 编译收尾自动写 **manifest**（输入快照：id → 内容指纹 + 会话归属；L2 另附
   域 → L1 文件映射）。指纹**现算 md5(content)**，不用库里的 content_hash
@@ -566,6 +600,31 @@ L2 重编 1 个域 → 全程 12 分钟。
 顺带修掉一个静默缺陷：manifest 的 `domains[].l1_files` 与磁盘页面的 `from_files` 会漂移
 （实测 `mcp__direct.md`：manifest 记 3 个域，磁盘 11 个域引用），旧逻辑会让那 8 个域的
 页面永远进不了增量范围。现在脏域以**磁盘来源**为准补全。
+
+**2026-11-14：分桶维度从「按日」改为「按项目」。**
+
+按日分桶解决了"重编放大"，但引入两个新问题：桶数按天**线性增长**（一年 365 个 L1 页），
+且同一项目的记忆散落在 N 个日桶里、**L1 编译时彼此看不见**——实测 254 条 MCP 记忆里
+**159 条被判 `similar`**（同一项目的不同批次结论），却因分在不同桶无法在 L1 层合并。
+
+改为按**工作目录编码**分桶（直接采用 DSH `projectKey()` 规则，见
+`dsh-session-persistence-jsonl`）：
+
+```
+D:\work\AgentMemHub  →  --D-work-AgentMemHub--
+/home/user/projects/foo                      →  --home-user-projects-foo--
+```
+
+桶数从"随时间增长"变成"随项目增长"（本机 4 个），同项目记忆进同一个 L1 页。
+
+历史数据的迁移**无法用规则完成**（迁移前的记忆既无 session 也无 cwd，项目归属在数据层面
+不存在），所以用 LLM 两阶段分组：`scripts/project_grouping_probe.py` 产出可人工复核的报告，
+`scripts/project_bucket_migrate.py` 按报告改 `distilled_memories.conversation_id` 与
+`units.conversation_id`（**两张表都要改**，否则面板改名了、检索还在旧桶）。
+
+⚠️ **`full-run` 不会重编 L1**：`_resolve_dirty()` 只看 align 的脏会话，而 align 按**记忆 id**
+比对——迁移只改 cid 不改 mid，所以旧页不会被清理、新桶也大多不会被编。迁移后必须显式
+删除旧 L1 页并 `build_manifest("l1", db)` 重建基线（2026-11-14 实测踩到）。
 
 ### 7.4 静默失败：manifest 必须只记「实际编译成了什么」
 
@@ -710,7 +769,7 @@ api_memories = 蒸馏路（distilled_memories JOIN dst_ units）
 - 存放：`database/backups/<时间戳id>/`（data_dir 沙箱覆盖，测试自动隔离）
 - **增量更新前自动快照**（`wiki.update` 开头，对齐判定通过后才做；失败旁路
   不阻塞更新），手动随时可做
-- **保留份数可配**：`snapshot.keep`，默认 **10** 份，超出自动删最旧。一份约
+- **保留份数可配**：`snapshot.keep`，默认 **5** 份，超出自动删最旧。一份约
   190 MB（索引库 176 MB + 两级 wiki 产物 5 MB），默认总占用约 **1.8 GB**——磁盘紧
   就调小，想留更长历史就调大。**非法值（非整数 / <1）回退默认**：该值的唯一用途是
   决定删哪些目录，配置写错时宁可多留，不能因一个笔误清空历史快照
@@ -741,9 +800,10 @@ POST /api/snapshots/restore?snapshot_id=<id>[&wiki_only=|&db_only=]
 ```
 
 `restore` 是**后台长任务**（`tasks.submit` 单飞行，进度轮询 `/api/admin/job`）：
-索引库整库覆盖 + wiki 产物整体替换，**先自动保存当前状态为保护快照**。
-⚠️ 覆盖索引库文件时，请确保 MCP server 无并发写入（面板 serve 自身持有
-短连接，后台任务内执行安全）——保险起见回滚时避免同时进行检索/写入操作。
+索引库经 SQLite 在线 backup 写回现有库 + wiki 目录暂存后整体换名，**先自动保存
+当前状态为保护快照**。不再按 `-wal/-shm` 是否存在拒绝恢复，也不再用 `force`
+绕过；真锁冲突由 SQLite 返回 BUSY。wiki 换名失败时会自动回退已恢复的 DB，
+若回退失败保护快照仍可用于人工恢复。
 回滚后各关联关系（dst_ 锚、[m<id>] 溯源、manifest 指纹、评分）随数据整体
 回到同一时点，自洽无需修补。
 
@@ -973,6 +1033,22 @@ GET  /api/wiki/pending/ignored  POST /api/wiki/pending/restore
     （两个页面根互不嵌套）；③ **能力缺口与数据损坏分开报**（`needs_ocr` 是 P1，数据不一致才是 P0）。
     召回侧因此多两个锚：`units.doc_id`（页面回指原件）与 `wiki_path`（**绝对路径** ——
     两阶段召回第二阶段必须能直接打开）。
+24. **记忆生命周期 M1 / M2 / M3.1**（2026-11-07 ~ 11-19）：补"数据只增不减"的三个缺口。
+    **M1 衰减**：半衰期 30 → **180 天**、新增 **90 天保鲜期**、衰减锚点改为
+    `max(创建时间, 最后命中)` —— 命中可以续命，但 boost 有界（`BOOST_CAP=0.3`），
+    只做 tie-breaker。**M2 冲突**：规则层检测"新旧结论取代"（`memory_conflicts`，
+    `--from-wiki` 优先做语义判断、`--scan` 兜底），处置三态（`superseded` /
+    `kept_both` / `dismissed`）都可逆；`superseded` 归档旧方必须**双层退场
+    （召回 + 编译）+ 双投影一起锁**，只锁一层等于没归档（踩坑实录见
+    [`memory-lifecycle.md`](memory-lifecycle.md) §11.5）。**M3.1 数据层**：
+    `stale` 候选排除用户已表态的条目（实测曾混入 6 条已归档）、新增 `tier`
+    证据分层（`conflict_old` / `never_hit`）、新建 `lifecycle.py` service、
+    补 4 个日志事件。设计与两次判断纠正见 [`memory-lifecycle.md`](memory-lifecycle.md)
+    §12，M3 计划见 [`lifecycle-panel-plan.md`](lifecycle-panel-plan.md)。
+25. **4.0 瘦身轨道与 P1b TTL**（2026-12-13 ~ 12-17）：`ingest.enabled` 默认 false（采集可选）、
+    三处隔离运行时、配置可编辑（`PUT /api/config`）、记忆 TTL 与 `source_project` 项目桶；
+    面板改为左侧层级侧栏 + 记忆操作四子页 / 记忆报表五子页；发布说明见 README 的
+    v4.0.0 Roadmap，当前待办见 README《4.0 已知问题与待办》。
 
 ---
 

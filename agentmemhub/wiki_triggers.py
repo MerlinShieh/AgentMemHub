@@ -37,25 +37,9 @@ from agentmemhub import wiki_manifest as wm
 #: 进程内单飞行锁：update 是长任务，两个触发点撞上时后到者直接放弃
 _RUN_LOCK = threading.Lock()
 
-#: **跨进程**单飞行锁的文件（update 可能从 MCP 进程、CLI、面板、脚本被同时触发）。
-#:
-#: 为什么必须是跨进程的：`threading.Lock` 只在单进程内有效。2026-09-21 实测
-#: MCP 的写入钩子（daemon 线程）与人工恢复脚本**并发**跑同一批产物 —— 日志里
-#: 出现两份"两段式：先分组"（条数还是 101 / 102 两个版本），两者同时写
-#: `out_l1_mimo` 与 manifest。
-#:
-#: 用**原子创建锁文件**（`O_CREAT|O_EXCL`）+ 内容写 PID/时间戳做跨进程互斥。
-#:
-#: 用**原子创建锁文件**（`O_CREAT|O_EXCL`）+ 内容写 PID/时间戳做跨进程互斥。
-#:
-#: 为什么不用 `msvcrt.locking` / `fcntl.flock`：实测在"追加模式打开 + 空文件先
-#: 写一字节再锁"这个用法下，**子进程持锁时父进程仍能拿到锁**（跨进程互斥没生效，
-#: 测试直接抓到了）。原子创建 + stale 判定语义明确、跨平台一致，代价是要自己
-#: 处理"进程崩溃留下锁文件"，所以写 PID/时间戳并在失效时抢占。
-#:
-#: 锁的最大持有时长（秒）：update 跑大会话可能近一小时，给足 3 小时。
-#: 超过即视为失效锁 —— 崩溃残留不能永久挡住 wiki 更新。
-_LOCK_MAX_AGE = 3 * 3600
+#: 跨进程单飞行锁交给 `run_lock.exclusive_path()`：操作系统对文件字节持锁，
+#: 进程崩溃自动释放，不再读取 PID/时间戳猜锁是否有效，也没有空文件窗口。
+#: 2026-09-21 实测 MCP 写入钩子与人工恢复脚本曾并发写同一批产物；必须跨进程。
 
 #: 「更新进行中」标记的**陈旧阈值**（秒）：超过它就判定为"上一轮异常退出"。
 #: 为什么需要：`update_started_at` 是**展示标记**，进程被强杀 / 断电时收尾代码
@@ -97,95 +81,29 @@ def lock_path() -> Path:
     return Path(log_dir()) / "wiki_update.lock"
 
 
-def _pid_alive(pid: int) -> bool:
-    """判断进程是否存活。
+def stop_path() -> Path:
+    """**跨进程**取消旗标：内容是本轮开始后请求停止的 epoch 秒。
 
-    **刻意不依赖 psutil**：它不在依赖里（实测未安装），而"判断存活"一旦失败就
-    会退化成"锁永久有效" —— 崩溃残留的锁会把 wiki 更新彻底挡住。
+    为什么不用进程内的 `threading.Event`：自动更新跑在 MCP 进程的写入钩子线程里，
+    而「请求停止」来自面板 / CLI 的另一个进程 —— 进程内事件传不过去。
+    旗标放在日志目录（与状态文件、锁文件同源），`wiki.update()` 的四个阶段边界
+    会检查它；**不硬杀线程**（理由同 `web/tasks.py`）。
     """
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            h = k32.OpenProcess(0x1000, False, pid)
-            if not h:
-                return False
-            try:
-                code = ctypes.c_ulong()
-                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return False
-                return code.value == 259            # STILL_ACTIVE
-            finally:
-                k32.CloseHandle(h)
-        except Exception:                           # noqa: BLE001
-            return True                             # 判断不了 → 保守认为存活
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except Exception:                               # noqa: BLE001
-        return True
-
-
-def _lock_is_stale() -> bool:
-    """锁文件是否已失效：持锁进程不在了，或超过最大持有时长。"""
-    try:
-        parts = lock_path().read_text(encoding="utf-8").split()
-        pid, ts = int(parts[0]), float(parts[1])
-    except Exception:                       # noqa: BLE001 —— 读不出来当失效
-        return True
-    if time.time() - ts > _LOCK_MAX_AGE:
-        return True
-    return not _pid_alive(pid)
-
-
-def _take_lock() -> bool:
-    """尝试原子创建锁文件；成功返回 True。"""
-    try:
-        fd = os.open(lock_path(), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        return False
-    except OSError:
-        return True                         # 打不开（磁盘/权限）→ 退化为不锁
-    try:
-        os.write(fd, ("%d %.3f" % (os.getpid(), time.time())).encode("utf-8"))
-    finally:
-        os.close(fd)
-    return True
+    from agentmemhub.logs import log_dir
+    return Path(log_dir()) / "wiki_update.stop"
 
 
 @contextmanager
 def _file_lock():
     """取得跨进程锁；拿不到时 yield False。
 
-    锁文件异常（磁盘只读、目录不可建）时**退化为不锁** —— 宁可承担并发风险，
-    也不能让 wiki 更新整体失效，更不能让异常炸掉调用方的写入流程。
+    锁文件异常（磁盘只读、目录不可建）时同样 yield False：**保守跳过本次更新**。
+    此前这里退化为不锁（把拿不到当成拿到），磁盘/权限异常时等于两个进程同时写同一批
+    产物 —— "不做"远好于"做坏"。异常仍不外抛（不炸掉调用方写入流程）。
     """
-    try:
-        lock_path().parent.mkdir(parents=True, exist_ok=True)
-    except Exception:                       # noqa: BLE001
-        yield True
-        return
-    got = _take_lock()
-    if not got and _lock_is_stale():
-        # 抢占失效锁：清掉后重试一次
-        try:
-            lock_path().unlink()
-        except OSError:
-            pass
-        got = _take_lock()
-    try:
+    from agentmemhub.run_lock import exclusive_path
+    with exclusive_path(lock_path()) as got:
         yield got
-    finally:
-        if got:
-            try:
-                lock_path().unlink()
-            except OSError:
-                pass
 
 
 @contextmanager
@@ -588,6 +506,19 @@ def _submit_offline(*, hook: str, dirty: int, now: datetime,
                 "seconds": round(time.time() - t0, 1)}
 
     sub = ((res or {}).get("l2") or {}).get("offline_submitted") or {}
+    # 注释说"提交成功才打标记"，但此前**没有判断 sub** —— `step: "nothing"`
+    # （请用 batch-resubmit 重提）与 `step: "waiting"`（还在排队）也会消耗掉当日
+    # 时点档与首写档，而它们什么都没提交（2026-12-08 修）。
+    if not sub:
+        step = str((res or {}).get("step") or "unknown")
+        err = "离线提交未产生任务（step=%s）" % step
+        _audit({"event": "trigger_update_error", "hook": hook,
+                "channel": "offline", "error": err})
+        _mark_failed(err)
+        return {"checked": True, "hook": hook, "should_run": True,
+                "reasons": reasons, "dirty": dirty, "channel": "offline",
+                "updated": False, "fired": False, "error": err,
+                "seconds": round(time.time() - t0, 1)}
     # 提交成功才打标记 —— 与实时路径**共用同一套状态**。语义是"**一天一轮 wiki
     # 更新**，走哪条通道由优先级决定"；共用正是"离线优先"要的：离线跑过之后，
     # 当天实时的时点档与首写档就不再触发。
@@ -668,6 +599,22 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     a = wiki.align(l1, "l1", db)
     s = a.get("stages", {}).get("l1", {})
     dirty = (s.get("added_total") or 0) + (s.get("changed_total") or 0)
+    has_dirty = bool(a.get("needs_recompile"))
+    # ⚠️ **L2 落后也要算"有脏"**（2026-12-08 修）：`wiki.update()` 里有一段专门
+    # 处理「L1 已同步、只有 L2 落后」（`_resolve_dirty` 的 `l2_stale_touched`），
+    # 但触发判定只看 L1 diff ⇒ L2 因覆盖率闸中止 / 域被跳过而落后时，自动路径
+    # **永远走不到那段**（在调用之前就以"库未变化"退出），只剩人工
+    # `--action update` / `full-run`。这里补一次**只读**的 L2 align，毫秒级。
+    if not has_dirty:
+        try:
+            a2 = wiki.align(l2, "l2", db)
+            if a2.get("needs_recompile"):
+                has_dirty = True
+                s2 = a2.get("stages", {}).get("l2", {})
+                dirty = max(dirty, (s2.get("added_total") or 0)
+                            + (s2.get("changed_total") or 0))
+        except Exception:                   # noqa: BLE001 —— 旁路：读不到不拖垮判定
+            pass
     state = _load_state()
     now = datetime.now()
 
@@ -678,7 +625,7 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     if bool(bcfg.get("enabled", False)):
         bverdict = ({"should_run": True, "reasons": ["手动强制"], "due_slots": []}
                     if force else
-                    evaluate(now=now, dirty=dirty, has_dirty=a["needs_recompile"],
+                    evaluate(now=now, dirty=dirty, has_dirty=has_dirty,
                              hook=hook, cfg=bcfg, state=state))
         if bverdict["should_run"]:
             res = _submit_offline(hook=hook, dirty=dirty, now=now, state=state,
@@ -692,7 +639,7 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     # ② 实时：离线没开 / 没命中 / 不可用时的路径（原行为，一字未改）
     verdict = ({"should_run": True, "reasons": ["手动强制"],
                 "due_slots": []} if force else
-               evaluate(now=now, dirty=dirty, has_dirty=a["needs_recompile"],
+               evaluate(now=now, dirty=dirty, has_dirty=has_dirty,
                         hook=hook, cfg=cfg, state=state))
     out: dict[str, Any] = {
         "checked": True, "hook": hook, "should_run": verdict["should_run"],
@@ -731,8 +678,22 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
     except Exception:                       # noqa: BLE001 —— 旁路
         pass
     t0 = time.time()
+    # 自动触发路径（MCP 写入钩子 / 手动触发检测）此前**没有** should_stop：
+    # 面板长任务有取消，但触发器跑到一半只能等它自己结束（实测 L1 33 分钟、
+    # L2 50 分钟）。跨进程旗标的语义：只认**本轮开始之后**写入的停止请求，
+    # 上一轮残留的文件不能把新的一轮在门口就停掉。
+    # 与 request_stop 写旗标同精度（三位小数）：全精度 t0 与 %.3f 写回的
+    # 时间在四舍五入窗口内可能让刚发出的停止请求看起来“早于本轮开始”。
+    run_started = round(t0, 3)
+
+    def _should_stop() -> bool:
+        try:
+            return float(stop_path().read_text(encoding="utf-8").strip()) >= run_started
+        except Exception:                   # noqa: BLE001 —— 没有旗标/读不出都算没请求
+            return False
+
     try:
-        upd = wiki.update(l1_dir=l1, l2_dir=l2, db=db)
+        upd = wiki.update(l1_dir=l1, l2_dir=l2, db=db, should_stop=_should_stop)
     except Exception as e:                  # noqa: BLE001 —— 失败如实返回，不打标记
         err = "%s: %s" % (type(e).__name__, str(e)[:300])
         # **失败必须留痕**：此前只塞进返回值，而 MCP 那条 daemon 路径会**丢弃
@@ -780,9 +741,47 @@ def _run_locked(*, hook: str, force: bool = False) -> dict[str, Any]:
             pass
         return out
 
+    # **早退但没真更新**也不能打标记（2026-12-08 修）：`update()` 有两处
+    # `updated: False` 的实质失败早退 —— 缺 manifest、以及"L2 基线落后但定位
+    # 不到可重编的域（请显式 full-run）"。它们没有 `l1` 键 ⇒ `n_bad == 0` ⇒
+    # 此前会消耗当日额度和 `first_write_daily`，并对外报 `fired: True`，
+    # 实则什么都没做。`aborted`（协作式中止/超时）同理。
+    # 把它和"L1 失败"归到同一类：宁可下轮再检查一次（幂等、便宜）。
+    if isinstance(upd, dict) and not upd.get("updated"):
+        msg = str(upd.get("message") or upd.get("aborted") or "未产生更新")[:200]
+        out["fired"] = False
+        out["fired_note"] = "update 未真正执行（不消耗触发额度）：%s" % msg
+        try:
+            from agentmemhub.logs import audit_wiki
+            audit_wiki({"event": "trigger_fired_skipped", "hook": hook,
+                        "reason": "not_updated", "message": msg[:300],
+                        "reasons": verdict["reasons"]})
+        except Exception:                   # noqa: BLE001 —— 审计旁路
+            pass
+        return out
+
     _mark_fired(_load_state(), now, verdict["due_slots"], hook)
     out["fired"] = True
     return out
+
+
+def request_stop() -> dict[str, Any]:
+    """请求停止**正在进行**的 wiki 更新（跨进程协作式，只落旗标）。
+
+    不会立刻停：`wiki.update()` 只在四个阶段边界检查（L1 前 / L1 后 /
+    L2 前 / L2 后），下个边界发现旗标就返回 `aborted`；已写出的产物与
+    未刷新基线由 `update()` 自己的语义处理（下轮增量会重算，不会丢数据）。
+    `aborted` 不消耗触发额度（`_run_locked` 的 not_updated 分支）。
+    """
+    if not status().get("in_progress", {}).get("running"):
+        return {"ok": False, "reason": "没有正在进行的 wiki 更新"}
+    try:
+        stop_path().parent.mkdir(parents=True, exist_ok=True)
+        stop_path().write_text("%.3f" % time.time(), encoding="utf-8")
+    except OSError as e:
+        return {"ok": False, "reason": "写取消旗标失败：%s" % e}
+    _audit({"event": "stop_requested"})
+    return {"ok": True, "reason": "已请求停止：在下一个阶段边界收工"}
 
 
 def status() -> dict[str, Any]:
@@ -799,9 +798,11 @@ def status() -> dict[str, Any]:
     in_progress: dict[str, Any] = {"running": False, "stale": False}
     if started:
         elapsed = None
+        started_dt = None
+        stop_req = False
         try:
-            elapsed = round((datetime.now()
-                             - datetime.fromisoformat(str(started))).total_seconds(), 1)
+            started_dt = datetime.fromisoformat(str(started))
+            elapsed = round((datetime.now() - started_dt).total_seconds(), 1)
         except Exception:                   # noqa: BLE001 —— 格式坏就当算不出
             pass
         # **陈旧标记不算「正在跑」**：进程被强杀 / 断电时收尾代码没机会执行，
@@ -809,11 +810,18 @@ def status() -> dict[str, Any]:
         # 10-15 挂到 10-19（3.8 天），用户一直以为还在更新。判据见
         # `_STALE_UPDATE_SECONDS`。
         stale = bool(elapsed is not None and elapsed > _STALE_UPDATE_SECONDS)
+        if not stale and started_dt is not None:
+            try:
+                stop_req = float(stop_path().read_text(
+                    encoding="utf-8").strip()) >= started_dt.timestamp()
+            except Exception:               # noqa: BLE001 —— 没有旗标不算请求
+                pass
         in_progress = {
             "running": not stale,
             "stale": stale,
             "started_at": started, "hook": state.get("last_hook"),
             "elapsed_seconds": elapsed,
+            "stop_requested": stop_req,
             "note": (("上一轮更新**异常退出**（开始于 %s，已 %.1f 小时没收尾）—— "
                       "这不是正在运行；结果以 last_update_at 与 logs/wiki.log 为准"
                       % (started, (elapsed or 0) / 3600)) if stale else

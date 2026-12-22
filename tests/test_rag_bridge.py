@@ -529,3 +529,81 @@ def test_去重_没有srcId且正文为空时不误删():
     hits = [_Proj(1), _Proj(2)]
     refmap = {1: {}, 2: {"srcId": ""}}
     assert len(rag_bridge._dedupe_projections(hits, refmap)) == 2
+
+
+# ── 幂等：同一内容只落一行（2026-12-08 审计修复的守卫）────────────────
+
+def test_同内容重复写入只落一行(rag_env):
+    """幂等键**不能**含时间戳。
+
+    历史实现把毫秒时间戳拼进 `_trace_id`，于是每次调用都是新 id：按 `legacy_id`
+    的去重永远不命中，同一内容在 units 里插多行（`src_id` 相同、`legacy_id` 不同）。
+    后果是记忆报表显示两条、归档按 `src_id` 只锁到其中一行（另一行仍被召回）。
+    """
+    import sqlite3
+
+    a = rag_bridge.save_memory_trace("同一段内容", tid="mcp_x1", ts=1)
+    assert a["imported"] == 1
+    b = rag_bridge.save_memory_trace("同一段内容", tid="mcp_x2", ts=2)
+    assert b["skipped"] == 1, "同内容第二次必须 skipped（内容级兜底）"
+
+    conn = sqlite3.connect(str(rag_bridge.settings().index_db))
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM units WHERE source='memory'").fetchone()[0]
+        assert n == 1, f"同内容应只有一行 units，实际 {n}"
+    finally:
+        conn.close()
+
+
+def test_不同内容各自落行(rag_env):
+    """内容级查重不能把不同内容也并掉。"""
+    import sqlite3
+
+    rag_bridge.save_memory_trace("内容甲", tid="mcp_a", ts=1)
+    rag_bridge.save_memory_trace("内容乙", tid="mcp_b", ts=2)
+    conn = sqlite3.connect(str(rag_bridge.settings().index_db))
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM units WHERE source='memory'").fetchone()[0]
+        assert n == 2
+    finally:
+        conn.close()
+
+def test_检索记录的是终审之后的命中(rag_env):
+    """命中统计必须在 `safe_cutoff_hits` **之后**记（2026-12-08 修）。
+
+    此前埋在 `hybrid_search` 出口，记的是终审截断**之前**的列表 —— 被切掉、
+    用户从没看到的条目也 hit_count+1、last_hit_at 刷新。后果：`never_hit`
+    分层失真（本该清理的永远进不了候选），衰减续命锚点被顶前；
+    `eval` / `bench` 的查询同样被计入。
+    """
+    import sqlite3
+
+    from agentmemhub.rag.recall_stats import hits_db_path
+
+    st = rag_bridge.settings()
+    rag_bridge.save_memory_trace("Python 虚拟环境与 uv 锁争用", tid="mcp_r1", ts=1)
+    rag_bridge.save_memory_trace("今天天气不错适合出门散步", tid="mcp_r2", ts=2)
+    rag_bridge.save_memory_trace("猫咪喜欢吃鱼罐头", tid="mcp_r3", ts=3)
+    rag_bridge.save_memory_trace("汽车保养要换机油和机滤", tid="mcp_r4", ts=4)
+
+    res = rag_bridge.search("agent", "uv 锁争用", k=8)
+    returned = len(res["hits"])
+    assert returned >= 1
+    # 内部字段必须剔干净，不能漏进响应
+    assert all("_uid" not in h for h in res["hits"])
+
+    hp = hits_db_path(st.index_db)
+    recorded = 0
+    if hp.exists():
+        db = sqlite3.connect(str(hp))
+        try:
+            recorded = db.execute(
+                "SELECT COALESCE(SUM(hit_count),0) FROM unit_recall_stats"
+            ).fetchone()[0]
+        finally:
+            db.close()
+    assert recorded == returned, (
+        f"命中库记录 {recorded} 条，最终只返回 {returned} 条 "
+        "—— 埋点记到了终审之前")

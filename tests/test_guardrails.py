@@ -95,7 +95,7 @@ def _client() -> TestClient:
     }], signature="t")
     s.close()
     from agentmemhub.web.app import create_app
-    return TestClient(create_app(tmp))
+    return TestClient(create_app(tmp), base_url="http://127.0.0.1:8086")
 
 
 def test_跨站写请求被拒():
@@ -122,7 +122,7 @@ def test_同源写请求放行():
     with mock.patch("agentmemhub.cli.run_ingest"), \
          mock.patch("agentmemhub.adapters.all_adapters", return_value=[]):
         r = c.post("/api/admin/ingest",
-                   headers={"Origin": "http://testserver",
+                   headers={"Origin": "http://127.0.0.1:8086",
                             "Sec-Fetch-Site": "same-origin"})
         assert r.status_code != 403
 
@@ -141,6 +141,72 @@ def test_读请求不受来源限制():
     c = _client()
     r = c.get("/api/stats", headers={"Origin": "http://evil.example"})
     assert r.status_code == 200
+
+
+# ------------------------------------------- Host 白名单（DNS rebinding）
+@pytest.mark.parametrize("host", [
+    "evil.example", "localhost.evil.example", "127.0.0.1.evil.example",
+    "testserver", "0.0.0.0",
+])
+def test_host非回环一律拒绝(host):
+    """只校验 Origin 时，攻击者域名解析到 127.0.0.1 就能自洽（Origin == Host）。
+
+    Host 头来自浏览器书签/任意页面里的 URL，不可信；GET 与 POST 都要拦。
+    """
+    from agentmemhub import logs
+    c = _client()
+    with mock.patch.object(logs, "record") as rec:
+        r = c.get("/api/stats", headers={"Host": host})
+    assert r.status_code == 403
+    assert any("Host" in str(call.args[0]) for call in rec.call_args_list)
+
+
+def test_host头缺失也拒绝():
+    c = _client()
+    r = c.get("/api/stats", headers={"Host": ""})
+    assert r.status_code == 403
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8086", "localhost:8086", "[::1]:8086"])
+def test_host回环名放行(host):
+    c = _client()
+    r = c.get("/api/stats", headers={"Host": host})
+    assert r.status_code == 200
+
+
+# ------------------------------ wiki 只读/补跑接口也统一校验产物目录与索引库
+def test_wiki接口不信任产物目录参数(tmp_path, monkeypatch):
+    """failures / retry / align 与 update 同属 wiki 入口，越界参数必须 400。
+
+    修复前这三个接口把 `out` / `l1` / `l2` 原样传下去：`/failures` 能读任意
+    manifest，`/retry` 会把任务目标指到产物目录之外，`/align` 还会按
+    调用方的 `db` 路径打开任意 SQLite。
+    """
+    c = _client()
+    root = tmp_path / "wiki_work"
+    cfg = types.SimpleNamespace(
+        wiki={"out_l1": str(root / "out_l1"), "out_l2": str(root / "out_l2")},
+        data_dir=str(tmp_path / "data"))
+    monkeypatch.setattr("agentmemhub.config.config", lambda: cfg)
+    evil = str(tmp_path / "elsewhere")
+
+    assert c.get("/api/wiki/failures", params={"out": evil}).status_code == 400
+    assert c.post("/api/wiki/retry", params={
+        "out": evil, "stage": "l1"}).status_code == 400
+    assert c.get("/api/wiki/align", params={"out": evil}).status_code == 400
+    assert c.get("/api/wiki/align", params={"l1": evil}).status_code == 400
+    assert c.get("/api/wiki/align", params={"l2": evil}).status_code == 400
+    assert c.get("/api/wiki/align", params={
+        "db": str(tmp_path / "guess.db")}).status_code == 400
+    # 待更新这一组曾经漏掉 out 守卫：伪造 manifest 能把整库算成 added，
+    # 再配合 hard drop 批量删记忆。四个入口必须与 failures/retry 同口径。
+    assert c.get("/api/wiki/pending", params={"out": evil}).status_code == 400
+    assert c.post("/api/wiki/pending/drop", json={
+        "ids": [1], "mode": "soft", "out": evil}).status_code == 400
+    assert c.get("/api/wiki/pending/ignored", params={
+        "out": evil}).status_code == 400
+    assert c.post("/api/wiki/pending/restore", json={
+        "ids": [1], "out": evil}).status_code == 400
 
 
 # ----------------------------------------------------------------- SSRF
@@ -166,6 +232,184 @@ def test_内网与元数据主机一律拒绝(host):
 def test_公网主机放行(host):
     from agentmemhub.feed.fetch import _is_private_host
     assert _is_private_host(host) is False
+
+
+@pytest.mark.parametrize("host", [
+    "127.1",            # 两段写法（libc 的 inet_aton 接受）—— 旧实现要求恰好 4 段
+    "0x7f000001",       # 单段十六进制 —— 旧实现同样漏
+    "0177.1",
+    "127.0.0.1.",
+    "::ffff:127.0.0.1", # IPv4-mapped IPv6
+])
+def test_数字形与映射IPv6主机变体也拦(host):
+    from agentmemhub.feed.fetch import _is_private_host
+    assert _is_private_host(host) is True
+
+
+def _fake_addrinfo(*ips):
+    import socket
+    out = []
+    for ip in ips:
+        if ":" in ip:
+            out.append((socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 443, 0, 0)))
+        else:
+            out.append((socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)))
+    return out
+
+
+def test_域名解析到内网拒绝(monkeypatch):
+    """只挡住了字面量还不够：公网域名（如 nip.io）可以解析到 127.0.0.1。"""
+    import agentmemhub.feed.fetch as F
+    seen = []
+
+    def fake(h, p, **kw):
+        seen.append((h, p))
+        return _fake_addrinfo("127.0.0.1")
+
+    monkeypatch.setattr(F.socket, "getaddrinfo", fake)
+    with pytest.raises(F.FeedError) as ei:
+        F._assert_public_url("http://rebind.example/a")
+    assert seen and seen[0][0] == "rebind.example"
+    assert ei.value.kind == "fetch" and not ei.value.retryable
+
+
+def test_域名任一解析结果在内网也给整条拒绝(monkeypatch):
+    import agentmemhub.feed.fetch as F
+    monkeypatch.setattr(F.socket, "getaddrinfo",
+                        lambda *a, **k: _fake_addrinfo("93.184.216.34", "10.0.0.5"))
+    with pytest.raises(F.FeedError) as ei:
+        F._assert_public_url("http://mixed.example/")
+    assert "10.0.0.5" in str(ei.value)
+
+
+def test_域名解析失败也是取回错误(monkeypatch):
+    import socket
+    import agentmemhub.feed.fetch as F
+
+    def boom(*a, **k):
+        raise socket.gaierror("no such host")
+
+    monkeypatch.setattr(F.socket, "getaddrinfo", boom)
+    with pytest.raises(F.FeedError) as ei:
+        F._assert_public_url("http://no-such-host.invalid/")
+    assert ei.value.kind == "fetch" and not ei.value.retryable
+
+
+class _FakeResp:
+    def __init__(self, status=200, headers=None, body=b"ok"):
+        self.status_code = status
+        self.headers = headers or {}
+        self.body = body
+
+    def iter_bytes(self):
+        yield self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_fetch_把连接钉在解析后的IP上并保留原域名Host与SNI(monkeypatch):
+    """DNS 校验与连接必须使用同一份解析结果；否则两次解析间会被重绑定。"""
+    import agentmemhub.feed.fetch as F
+    import httpx
+    monkeypatch.delenv("AGENTMEMHUB_TEST_SANDBOX", raising=False)
+    monkeypatch.setattr(F.socket, "getaddrinfo",
+                        lambda *a, **k: _fake_addrinfo("93.184.216.34"))
+    calls = []
+
+    class FakeClient:
+        def __init__(self, **kw):
+            calls.append(("init", kw))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url, headers=None, extensions=None):
+            calls.append(("stream", str(url), headers, extensions))
+            return _FakeResp(200, {"content-type": "text/html"}, b"hello")
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    r = F.fetch("https://rebind.example/a.html?q=1")
+    init = [x[1] for x in calls if x[0] == "init"][0]
+    assert init["trust_env"] is False and init["follow_redirects"] is False
+    stream = [x for x in calls if x[0] == "stream"][0]
+    assert stream[1] == "https://93.184.216.34/a.html?q=1"
+    assert stream[2]["Host"] == "rebind.example"
+    assert stream[3] == {"sni_hostname": "rebind.example"}
+    assert r.url == "https://rebind.example/a.html?q=1"
+    assert r.status == 200 and r.body == b"hello"
+
+
+def test_fetch_重定向重新解析且指向内网时拒绝(monkeypatch):
+    import agentmemhub.feed.fetch as F
+    import httpx
+    monkeypatch.delenv("AGENTMEMHUB_TEST_SANDBOX", raising=False)
+
+    def fake(h, p, **kw):
+        return _fake_addrinfo("93.184.216.34" if h == "public.example" else "10.0.0.5")
+
+    monkeypatch.setattr(F.socket, "getaddrinfo", fake)
+    streamed = []
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url, headers=None, extensions=None):
+            streamed.append((str(url), headers.get("Host"), extensions))
+            return _FakeResp(302, {"location": "http://internal.example/secret"})
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    with pytest.raises(F.FeedError) as ei:
+        F.fetch("http://public.example/")
+    assert len(streamed) == 1, "重定向目标必须先校验，不能发出第二跳"
+    assert streamed[0][1] == "public.example"
+    assert "10.0.0.5" in str(ei.value) and not ei.value.retryable
+
+
+def test_fetch_重定向后Host与SNI跟着新域名走(monkeypatch):
+    import agentmemhub.feed.fetch as F
+    import httpx
+    monkeypatch.delenv("AGENTMEMHUB_TEST_SANDBOX", raising=False)
+    monkeypatch.setattr(F.socket, "getaddrinfo", lambda h, p, **k: _fake_addrinfo(
+        "93.184.216.34" if h == "a.example" else "93.184.216.35"))
+    streamed = []
+
+    class FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url, headers=None, extensions=None):
+            streamed.append((str(url), headers.get("Host"), extensions))
+            if len(streamed) == 1:
+                return _FakeResp(302, {"location": "https://b.example/next"})
+            return _FakeResp(200, {}, b"done")
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    r = F.fetch("http://a.example/start")
+    assert [s[0] for s in streamed] == [
+        "http://93.184.216.34/start", "https://93.184.216.35/next"]
+    assert [s[1] for s in streamed] == ["a.example", "b.example"]
+    assert streamed[1][2] == {"sni_hostname": "b.example"}
+    assert r.url == "https://b.example/next" and r.body == b"done"
 
 
 # ------------------------------------------------------- 投喂：文件名清洗

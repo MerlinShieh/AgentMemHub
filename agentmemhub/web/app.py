@@ -7,8 +7,11 @@
 """
 from __future__ import annotations
 
+import ipaddress
+import re
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -29,6 +32,48 @@ _CAP_REASONING = 200
 _CAP_DIFF = 400
 _MAX_EVENTS = 100          # 单会话最多下发的事件条数
 _HEAD_EVENTS = 88          # 截断时保留前 N 条
+
+# 配置里这些键的值**永不出现在 HTTP 响应里**（`GET /api/config` 服务端脱敏）。
+# 与 `config_write._SECRET_PATH_RE` 同一口径：前端已经按路径打码，但明文只要
+# 还在响应体里就等于没有脱敏（浏览器插件 / 开发者工具 / 抓包都能看到）。
+# 词边界：不能因为 `maxTokens` 里含有 token 就把模型参数 512 也打成 ***。
+_CONFIG_SECRET_RE = re.compile(
+    r"(?<![a-z])(api_key|token|secret|password|passwd|access_key)(?![a-z])", re.I)
+_CONFIG_MASK = "***"
+
+
+def _mask_secret_path(path: str) -> bool:
+    return bool(_CONFIG_SECRET_RE.search(str(path or "")))
+
+
+def _redact_config_view(d: dict) -> dict:
+    """把 `GET /api/config` 响应里的敏感值换成占位符（原地修改后返回）。
+
+    覆盖 `entries`、`drift` 的 `missing` / `obsolete` / `changed` 与
+    `env_overrides[].value` —— 体检值是**对比 example 的原文**，此前前端靠
+    `cfgMask(path, …)` 打码，但服务端响应里仍然是真密钥。
+    """
+    for e in d.get("entries") or []:
+        if _mask_secret_path(e.get("path")) and e.get("value_raw") not in ("", None):
+            e["value_raw"] = _CONFIG_MASK
+            e["masked"] = True
+    dr = d.get("drift") or {}
+    for key in ("missing", "obsolete"):
+        for e in dr.get(key) or []:
+            if _mask_secret_path(e.get("path")) and e.get("value_raw") not in ("", None):
+                e["value_raw"] = _CONFIG_MASK
+                e["masked"] = True
+    for e in dr.get("changed") or []:
+        if _mask_secret_path(e.get("path")):
+            for k in ("local_raw", "example_raw"):
+                if e.get(k) not in ("", None):
+                    e[k] = _CONFIG_MASK
+            e["masked"] = True
+    for o in d.get("env_overrides") or []:
+        if _mask_secret_path(o.get("path")) and o.get("value") not in ("", None):
+            o["value"] = _CONFIG_MASK
+            o["masked"] = True
+    return d
 
 # 注意：必须定义在模块顶层 —— app.py 启用了 `from __future__ import annotations`，
 # FastAPI 从模块全局命名空间解析类型注解；嵌套在工厂函数内的类会解析失败，
@@ -118,6 +163,49 @@ class FeedFormatsIn(BaseModel):
 class FeedIdIn(BaseModel):
     doc_id: str = ""
     purge: bool = False
+
+
+class ConfigPutIn(BaseModel):
+    """写回一个配置键（`PUT /api/config`）。
+
+    `path` 是 yaml 里的点分路径（与 `GET /api/config` 的 `entries[].path` 一致）；
+    `value` 用 `Any` 而不是 `str`：面板的开关会传 `true/false`、数字框会传
+    数字，服务端统一在 `config_write.validate_raw` 里规范化 —— 让调用方
+    不必先把所有东西转成字符串（那种地方最容易出现 `"false"` 被当成真值）。
+    """
+    path: str
+    value: Any = None
+
+
+class MemoryExpireIn(BaseModel):
+    """改一条记忆的过期时间（`POST /api/memories/{mid}/expire`）。
+
+    `action="clear"` 取消过期（`expires_at = NULL`）—— 到期本来就只影响
+    召回与 wiki 编译输入，账本一行不删，所以"取消"不涉及任何数据恢复；
+    `action="renew"` 从**当前时刻**起续 `days` 天，刻意不叠加在旧到期时间上：
+    一条早就过期的记忆若按旧时间叠加，续完可能仍是过去时间（用户会以为
+    按钮没生效）。
+    """
+    action: str = "clear"
+    days: int = 0
+
+
+class MemoryWriteIn(BaseModel):
+    """网页直接写入一条记忆（`POST /api/memories`）。
+
+    `source` 两种写入方式：
+    - `mcp`：与 MCP `memory_save` 同一条路径 —— 召回 units + 蒸馏账本
+      （可带 type/topic/TTL，可被 wiki 编译），`model` 记为 `memory_save(web)`；
+    - `manual`：只写召回 units（`source='memory'`），列表里显示「手动写入」，
+      不进蒸馏账本、不参与 wiki 编译。
+    """
+    content: str
+    source: str = "manual"
+    importance: str = "normal"
+    type: str = "fact"
+    topic: str = ""
+    tags: list[str] = []
+    ttl_days: int = 0
 
 
 def _exclusions_map(store) -> dict:
@@ -266,11 +354,19 @@ def _emit_task(fn) -> Any:
     return _do
 
 
-def _run_ingest_fn(cli, adapters, source: str, signature: str):
-    """看板「提取入库」后台动作：全部/指定 source 提取入库。"""
+def _run_ingest_fn(cli, adapters, sources: Optional[list[str]], signature: str,
+                   full: bool = False):
+    """「提取会话」后台动作：按来源列表提取入库（`sources` 空 = 全部来源）。
+
+    旧签名只收一个 `source` 字符串（""=全部）；现在「记忆操作·提取会话」页可以
+    多选来源，并带 `full`（整源重扫，忽略会话级增量）。两者最终都落到
+    `cli.run_ingest(sources, signature=..., full=...)`。
+    """
+    picked = [str(s).strip() for s in (sources or []) if str(s).strip()]
+
     def _run() -> None:
-        sources = [source] if source else [a.source for a in adapters.all_adapters()]
-        cli.run_ingest(sources, signature=signature)
+        targets = picked or [a.source for a in adapters.all_adapters()]
+        cli.run_ingest(targets, signature=signature, full=bool(full))
     return _emit_task(_run)
 
 
@@ -463,9 +559,91 @@ def _wiki_out_guard(p: str, key: str) -> str:
             return raw
         except ValueError:
             pass
+    from agentmemhub import logs
+    logs.record(f"拒绝 wiki 产物目录：{key}={raw} 不在 {root} 之下", level="warn")
     raise HTTPException(
         status_code=400,
         detail=f"{key} 必须落在 {root} 之下（实际收到：{raw}）") from None
+
+
+def _wiki_out_guard_any(p: str) -> str:
+    """允许落在**任一已配置的** wiki 产物根下（`out_l1` / `out_l2`）。
+
+    failures / retry 的 `out` 不分 L1/L2；align 还有 `l1` / `l2` 两个参数。
+    不能直接拿某个 key 的未配置分支去套 —— 那个分支是「没配就不设限」。
+    """
+    from fastapi import HTTPException
+
+    from agentmemhub.config import config as _cfg
+
+    raw = str(p or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="out 不能为空")
+    wiki = _cfg().wiki or {}
+    keys = [k for k in ("out_l1", "out_l2")
+            if str(wiki.get(k) or "").strip()]
+    if not keys:
+        return raw
+    last = None
+    for key in keys:
+        try:
+            return _wiki_out_guard(raw, key)
+        except HTTPException as e:
+            last = e
+    raise last
+
+
+def _wiki_db_guard(db: str) -> str:
+    """align 的 `db` 只允许读配置的数据目录下的库（不让人按路径猜库）。"""
+    from fastapi import HTTPException
+
+    from agentmemhub.config import config as _cfg
+
+    raw = str(db or "").strip()
+    if not raw:
+        return raw
+    roots = [Path(_cfg().data_dir).resolve()]
+    try:
+        from agentmemhub import rag_bridge
+        roots.append(Path(rag_bridge.settings().index_db).resolve().parent)
+    except Exception:                     # noqa: BLE001 —— 配置不全时仍按 data_dir 判
+        pass
+    target = Path(raw).resolve()
+    for root in roots:
+        try:
+            target.relative_to(root)
+            return raw
+        except ValueError:
+            continue
+    from agentmemhub import logs
+    logs.record(f"拒绝 wiki 对齐 db：{raw} 不在配置的数据目录之下", level="warn")
+    raise HTTPException(
+        status_code=400,
+        detail=f"db 必须落在配置的数据目录之下（实际收到：{raw}）")
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Host 头是否指向本机回环（`localhost` / 127.0.0.0/8 / ::1）。
+
+    只认回环：面板没有鉴权，任何非回环 Host 都没有「合法」的本地用途；
+    允许外部主机名等于把 DNS rebinding 的口子留在门口。
+    """
+    h = str(host or "").strip().lower()
+    if not h:
+        return False
+    try:
+        hostname = urlsplit("//" + h).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    hostname = hostname.rstrip(".")
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def _logged_task(name: str, fn) -> Any:
@@ -487,6 +665,22 @@ def _logged_task(name: str, fn) -> Any:
             logs.record(f"失败：{name}（id={meta['id']}）→ {e}", level="error")
             raise
     return _do
+
+
+def _submit_no_cancel(name: str, fn) -> Any:
+    """提交一个**没有取消检查点**的长任务（`cancelable=False`）。
+
+    `tasks.submit` 默认 `cancelable=True`，但取消只能靠任务自己在阶段边界检查
+    `meta["should_stop"]()`。ingest / push / score / clean / exclude / distill /
+    rebuild / wiki-retry 这几个任务的 `fn` 里**一次都没读过 meta**，于是：
+      · 点「请求取消」不生效（旗标置了没人看）；
+      · 任务其实**跑完了**，却被 `tasks._run` 的终态判定改成 `canceled`
+        +「未跑完」——前端还因此不刷新列表（自动刷新只认 `done`）。
+    对它们诚实的做法是不显示取消按钮、跑完就是 `done`。
+    （`/api/wiki/update` 有四个检查点，仍走默认的可取消路径。）
+    """
+    from agentmemhub.web import tasks
+    return tasks.submit(name, fn, cancelable=False)
 
 
 def _tail_wiki_log(emit, stop, job_id: str = "") -> None:
@@ -682,7 +876,7 @@ def create_app(db_path: Path | None = None):
     app = FastAPI(
         title="AgentMemHub Web",
         description="统一 Agent 会话库的查询与管理 API（本地只读+有限管理）",
-        version="0.1.0",
+        version="4.0.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
     )
@@ -697,18 +891,33 @@ def create_app(db_path: Path | None = None):
         发起简单请求（不带预检），副作用照样执行 —— 而这里的副作用是覆盖索引库、
         `rmtree` 产物目录、删投喂素材。
 
-        判据：只对非只读方法、且浏览器**自己声明了来源**的请求校验同源。
-        `curl` / CLI / MCP 不带这些头，放行（它们不是浏览器，没有 CSRF 面）。
+        判据：
+          ① **所有方法**的 Host 必须是回环名（`localhost` / `127.0.0.0/8` / `::1`）。
+             只校验 Origin 时，DNS rebinding 让攻击者域名解析到 127.0.0.1，
+             `Origin` 与 `Host` 同为攻击者域名就自洽了（浏览器视角仍是同源）。
+          ② 非只读方法、且浏览器**自己声明了来源**的请求校验同源。
+             `curl` / CLI / MCP 不带这些头，放行（它们不是浏览器，没有 CSRF 面）。
         """
+        host = (request.headers.get("host") or "").strip()
+        if not _is_loopback_host(host):
+            from agentmemhub import logs
+            logs.record(
+                "拒绝请求：Host 不在本机回环白名单（host=%s method=%s path=%s）"
+                % (host or "<空>", request.method, request.url.path), level="warn")
+            return JSONResponse({"detail": "拒绝请求：Host 不在本机回环白名单"},
+                                status_code=403)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = (request.headers.get("origin") or "").strip()
             site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-            host = (request.headers.get("host") or "").strip()
-            if origin and host and origin not in ("http://" + host,
-                                                  "https://" + host):
+            if origin and origin not in ("http://" + host,
+                                         "https://" + host):
+                from agentmemhub import logs
+                logs.record("拒绝跨站请求：Origin 不匹配（host=%s）" % host, level="warn")
                 return JSONResponse({"detail": "拒绝跨站请求：Origin 不匹配"},
                                     status_code=403)
             if site and site not in ("same-origin", "none"):
+                from agentmemhub import logs
+                logs.record("拒绝跨站请求：Sec-Fetch-Site=%s" % site, level="warn")
                 return JSONResponse({"detail": "拒绝跨站请求：Sec-Fetch-Site=%s" % site},
                                     status_code=403)
         return await call_next(request)
@@ -839,7 +1048,9 @@ def create_app(db_path: Path | None = None):
     @app.get("/api/conversations/{source}/{cid}/events", summary="会话事件流（按需分页）")
     def api_events(source: str, cid: str,
                    offset: int = Query(default=0, ge=0, description="从第几条事件开始（分页游标）"),
-                   limit: int = Query(default=_MAX_EVENTS, ge=1, le=500, description="本次返回条数")):
+                   limit: int = Query(default=_MAX_EVENTS, ge=1, le=500, description="本次返回条数"),
+                   turn: Optional[str] = Query(
+                       default="", description="轮次锚：附带返回该轮次第一条事件的偏移 offset（没有则 null）")):
         """标准分页返回该会话事件流（按 seq 升序；前端倒序显示）。"""
         with _LOCK:
             conv = store.get_conversation(source, cid)
@@ -851,6 +1062,14 @@ def create_app(db_path: Path | None = None):
         whole, turns = store.exclusion_state(source, cid)   # R6 排除态
         shown = [_event_to_short(e, whole=whole, excluded_turns=turns)
                  for e in page_events]
+        # 深链「记忆 → 会话」要定位轮次：轮次可能不在默认的尾页上，由服务端先给出它的
+        # 事件偏移，前端才能加载正确的那一页（否则 locateTurn 在尾页 DOM 里找不到锚）。
+        turn_offset: Optional[int] = None
+        if turn:
+            for i, e in enumerate(events):
+                if getattr(e, "turn_key", "") == turn:
+                    turn_offset = i
+                    break
         return JSONResponse({
             "total": total,
             "offset": offset,
@@ -858,6 +1077,7 @@ def create_app(db_path: Path | None = None):
             "capped": total > offset + limit,
             "events": shown,
             "exclusion": {"whole": whole, "turns": sorted(turns)},
+            "turnOffset": turn_offset,
         })
 
     @app.delete("/api/conversations/{source}/{cid}", summary="删除会话（级联清索引并写墓碑）")
@@ -991,27 +1211,52 @@ def create_app(db_path: Path | None = None):
         except Exception:
             raise HTTPException(status_code=503, detail="memory engine offline")
 
-    @app.get("/api/engine/search", summary="语义检索记忆（三路融合召回）")
+    @app.get("/api/engine/search", summary="语义检索记忆（三路融合召回 + 筛选）")
     def api_engine_search(q: str = Query(default="", min_length=1, description="检索词"),
-                         top: int = Query(default=20, ge=1, le=50, description="返回条数上限（1~50）")):
-        """语义检索：返回 hits（含会话定位信息，前端可点击跳转）。"""
-        import json as _json
+                         top: int = Query(default=20, ge=1, le=50, description="返回条数上限（1~50）"),
+                         kind: str = Query(default="", description="层级筛选（逗号多选）：page 知识页 / memory 记忆 / message 会话消息"),
+                         origin: str = Query(default="", description="来源性质（逗号多选）：native 自有沉淀 / external 外部投喂"),
+                         source: str = Query(default="", description="来源筛选（逗号多选）：zcode 等采集源 / mcp / memory / wiki")):
+        """语义检索：返回 hits（含层级/来源/会话定位，前端可按层级·来源筛选）。
+
+        `kind` / `origin` / `source` 是**结果层筛选**：引擎先按召回档凑候选，
+        再在结果层过滤并截到 `top` —— 不能先截再滤，那会把想要的层级全滤没。
+        单值 `origin` 同时透传引擎缩小候选池（引擎的 origin 过滤只收单值）。
+        """
+        from collections import Counter
+
         from agentmemhub import engine_api
+        from agentmemhub import logs as _logs
         ov = _require_engine()
+        kinds = {x.strip() for x in (kind or "").split(",") if x.strip()}
+        origins = {x.strip() for x in (origin or "").split(",") if x.strip()}
+        sources = {x.strip() for x in (source or "").split(",") if x.strip()}
+        body: dict = {"agent": "hermes", "query": q}
+        if len(origins) == 1:
+            body["origin"] = next(iter(origins))
         try:
             # 标注调用方：**用户主动查询**希望"尽量不遗漏"，可以比 Agent 自动
             # 召回配得更宽松（对应 `rag.retrieval.callers.panel`）
             from agentmemhub.rag.config import retrieval_caller
             with retrieval_caller("panel"):
                 res = engine_api.engine_request(
-                    "POST", "/api/v1/memory/search",
-                    body={"agent": "hermes", "query": q}, timeout=30)
+                    "POST", "/api/v1/memory/search", body=body, timeout=30)
         except engine_api.EngineAuthError as e:
             raise HTTPException(status_code=503, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"engine query failed: {e}")
+
+        def _keep(h: dict) -> bool:
+            return ((not kinds or (h.get("kind") or "message") in kinds)
+                    and (not origins or (h.get("origin") or "native") in origins)
+                    and (not sources or (h.get("source") or "") in sources))
+
+        matched = [h for h in (res.get("hits") or []) if _keep(h)]
         hits = [
             {"tier": h.get("tier"), "refKind": h.get("refKind"),
+             "kind": h.get("kind") or "message",
+             "origin": h.get("origin") or "native",
+             "wikiPath": h.get("wikiPath") or "",
              "score": h.get("score"), "snippet": h.get("snippet") or "",
              "refId": h.get("refId"),
              # 会话定位（点击跳转到对应会话/轮次）
@@ -1020,21 +1265,18 @@ def create_app(db_path: Path | None = None):
              "turnKey": h.get("turnKey") or "",
              "title": h.get("title") or "",
              "atomic": bool(h.get("atomic"))}
-            for h in (res.get("hits") or [])[:top]
+            for h in matched[:top]
         ]
         # 记忆操作事实流：面板检索同样留痕（与 MCP 检索同一条事实流，用 path 区分）
         try:
-            from collections import Counter
-            from agentmemhub import logs as _logs
             _logs.audit_memory({
                 "event": "read", "path": "http", "actor": "panel", "query": q,
-                "top": top, "hits": len(hits),
-                "kinds": dict(Counter((h.get("kind") or "message")
-                                      for h in (res.get("hits") or [])[:top])),
+                "top": top, "hits": len(hits), "matched": len(matched),
+                "kinds": dict(Counter(h["kind"] for h in hits)),
             })
         except Exception:                   # noqa: BLE001 —— 审计旁路
             pass
-        return JSONResponse({"query": q, "hits": hits,
+        return JSONResponse({"query": q, "hits": hits, "matched": len(matched),
                              "injectedContext": res.get("injectedContext") or "",
                              "episodes": ov.get("episodes"),
                              "traces": ov.get("traces")})
@@ -1088,6 +1330,8 @@ def create_app(db_path: Path | None = None):
         order: str = Query(default="desc", description="排序方向：asc|desc"),
         page: int = Query(default=1, ge=1, description="页码，从 1 起"),
         page_size: int = Query(default=20, ge=1, le=100, description="每页条数（上限 100）"),
+        includeExpired: bool = Query(
+            default=False, description="含已过期（TTL 到期）记忆"),
     ):
         """记忆报表数据源：蒸馏终稿（含归档可筛）+ Agent 手动写入的记忆。
 
@@ -1100,8 +1344,9 @@ def create_app(db_path: Path | None = None):
         禁用加权（该条不在召回面上）。
         """
         import sqlite3 as _sq
+        import time as _time
 
-        from agentmemhub import rag_bridge
+        from agentmemhub import rag_bridge, session_origin
         from agentmemhub.distill import DISTILLED_SRC_PREFIX
         st = rag_bridge.settings()
         # 跨库：蒸馏记忆/手动记忆在索引库，会话（sessionUid/标题）在采集库。
@@ -1111,6 +1356,12 @@ def create_app(db_path: Path | None = None):
         src = _sq.connect(f"file:{Path(store.db_path).as_posix()}?mode=ro", uri=True)
         src.row_factory = _sq.Row
         try:
+            # 只读连接**不能**迁移：索引库可能还没跑过 `sync`（`expires_at` 列是
+            # P1b-1 才加的）→ TTL 字段整体降级，否则报表会因"没跑过写迁移"
+            # 直接 500（实测踩过：`no such column: m.expires_at`）。
+            has_exp = any(r[1] == "expires_at" for r in idx.execute(
+                "PRAGMA table_info(distilled_memories)"))
+            exp_sel = " m.expires_at," if has_exp else " 0 AS expires_at,"
             # 采集库资产：source/id → (session_uid, title)
             conv_meta = {r["k"]: (r["uid"], r["t"]) for r in src.execute(
                 "SELECT source || '/' || id AS k, session_uid AS uid, title AS t"
@@ -1139,7 +1390,8 @@ def create_app(db_path: Path | None = None):
             distill_sel = (
                 "SELECT 'distilled' AS origin, m.id, m.source, m.conversation_id,"
                 " m.type, m.topic, m.content, m.confidence, m.status, m.model,"
-                " m.created_at, m.turn_key, m.dedup_of,"
+                " m.created_at, m.turn_key, m.dedup_of, m.source_session_id,"
+                + exp_sel +
                 " u.id AS unit_id, v.value AS value,"
                 " v.manual_value AS manual_value," + title_col
                 + " FROM distilled_memories m"
@@ -1150,6 +1402,11 @@ def create_app(db_path: Path | None = None):
                 " 'manual' AS type, NULL AS topic, u.text AS content,"
                 " NULL AS confidence, 'new' AS status, NULL AS model,"
                 " u.time AS created_at, NULL AS turn_key, NULL AS dedup_of,"
+                # units 表没有真实会话列（它是召回投影，只认虚拟分桶的
+                # conversation_id）→ 手动路恒为 NULL，与蒸馏路列数对齐
+                " NULL AS source_session_id,"
+                # TTL 只存在于蒸馏账本（manual 路是 units 投影，没有到期概念）
+                " NULL AS expires_at,"
                 " u.id AS unit_id, v.value AS value,"
                 " v.manual_value AS manual_value," + title_col
                 + " FROM units u LEFT JOIN unit_values v ON v.unit_id = u.id"
@@ -1163,6 +1420,7 @@ def create_app(db_path: Path | None = None):
                 "   WHERE dm.slice_key = 'mcp:' || substr(u.legacy_id, 5))")
 
             where, args = [], []
+            now_ts = int(_time.time())
             srcs = [x.strip() for x in (source or "").split(",") if x.strip()]
             if srcs:
                 where.append(f"t.source IN ({','.join('?' * len(srcs))})")
@@ -1191,8 +1449,13 @@ def create_app(db_path: Path | None = None):
                              if uid_ == sessionUid]
                 pairs = [tuple(k.split("/", 1)) for k in pair_keys]
                 if not pairs:
-                    return JSONResponse({"items": [], "total": 0, "page": page,
-                                         "pageSize": page_size, "stats": {}})
+                    _live0 = ("(t.expires_at IS NULL OR t.expires_at = 0"
+                              f" OR t.expires_at > {now_ts})")
+                    all_total0 = idx.execute(
+                        f"SELECT COUNT(*) FROM ({distill_sel} UNION ALL {manual_sel}) t"
+                        f" WHERE t.status IN ('new','similar') AND {_live0}").fetchone()[0]
+                    return JSONResponse({"items": [], "total": 0, "allTotal": all_total0,
+                                         "page": page, "pageSize": page_size, "stats": {}})
                 cond = " OR ".join(["(t.source=? AND t.conversation_id=?)"] * len(pairs))
                 where.append(f"({cond})")
                 args += [x for pr in pairs for x in pr]
@@ -1204,6 +1467,17 @@ def create_app(db_path: Path | None = None):
                 like = f"%{(q or '').strip()}%"
                 args += [like, like]
             wsql = (" WHERE " + " AND ".join(where)) if where else ""
+            # TTL 过滤**不**放进公共 `where`：`stats.expired` 要的是"当前筛选
+            # 条件下有多少条已过期"，它必须不带这条过滤（否则恒为 0 —— 实测踩过）。
+            # 公共 where = 用户筛选条件；wsql_live = 用户筛选 + TTL 存活条件。
+            _live = ("(t.expires_at IS NULL OR t.expires_at = 0"
+                     f" OR t.expires_at > {now_ts})")
+            _dead = ("t.expires_at IS NOT NULL AND t.expires_at > 0"
+                     f" AND t.expires_at <= {now_ts}")
+            if includeExpired or not has_exp:
+                wsql_live = wsql
+            else:
+                wsql_live = (wsql + " AND " + _live) if wsql else " WHERE " + _live
 
             union = f"({distill_sel} UNION ALL {manual_sel})"
             titles = conv_meta
@@ -1218,7 +1492,12 @@ def create_app(db_path: Path | None = None):
                               " WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END",
                 "status": "CASE t.status WHEN 'new' THEN 0 WHEN 'similar' THEN 1"
                           " WHEN 'merged' THEN 2 WHEN 'duplicate' THEN 3 ELSE 4 END",
-                "conversation": "COALESCE(t.conversation_title, t.conversation_id)",
+                # 「来源会话」是**一列两语义**：蒸馏记忆按统一会话标题排，
+                # MCP 直写记忆没有统一会话（conversation_id 是 direct-YYYY-MM-DD
+                # 虚拟分桶）→ 退到写入会话（source_session_id），再退到分桶名。
+                # 这样一列一个排序键，不必再单开 `session` 排序（面板也只有一列）。
+                "conversation": "COALESCE(t.conversation_title,"
+                                " t.source_session_id, t.conversation_id)",
             }
             key = sort if sort in _SORT_EXPR else "time"
             if key == "conversation" and not attached:
@@ -1228,20 +1507,33 @@ def create_app(db_path: Path | None = None):
                      if key == "value" else "")
             order = f"{nulls}{_SORT_EXPR[key]} {direction}, t.origin, t.id"
             total = idx.execute(
-                f"SELECT COUNT(*) FROM {union} t{wsql}", args).fetchone()[0]
+                f"SELECT COUNT(*) FROM {union} t{wsql_live}", args).fetchone()[0]
+            # 侧栏徽章要的是**全量**活跃条数，不随当前筛选变（否则筛一下
+            # 会话徽章就跟着掉成 0 / 24）。allTotal = 全部活跃且未过期。
+            all_total = idx.execute(
+                f"SELECT COUNT(*) FROM {union} t"
+                f" WHERE t.status IN ('new','similar') AND {_live}").fetchone()[0]
             items = [dict(r) for r in idx.execute(
-                f"SELECT * FROM {union} t{wsql} ORDER BY {order}"
+                f"SELECT * FROM {union} t{wsql_live} ORDER BY {order}"
                 " LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size]).fetchall()]
             stats = {
+                # 过期条数单独给：前端要拿它显示「含过期」开关上的角标，
+                # 且它**不受** includeExpired 影响 —— "有 N 条过期了"这件事
+                # 本身要一直可见，否则不勾开关就永远不知道有东西到期了。
+                # 用公共 `wsql`（不带存活过滤）+ `_dead`，才是"当前筛选下"的过期数。
+                "expired": (idx.execute(
+                    f"SELECT COUNT(*) FROM {union} t"
+                    + (wsql + " AND " if wsql else " WHERE ") + _dead,
+                    args).fetchone()[0] if has_exp else 0),
                 "byType": dict(idx.execute(
-                    f"SELECT t.type, COUNT(*) FROM {union} t{wsql}"
+                    f"SELECT t.type, COUNT(*) FROM {union} t{wsql_live}"
                     " GROUP BY t.type", args).fetchall()),
                 "byStatus": dict(idx.execute(
-                    f"SELECT t.status, COUNT(*) FROM {union} t{wsql}"
+                    f"SELECT t.status, COUNT(*) FROM {union} t{wsql_live}"
                     " GROUP BY t.status", args).fetchall()),
                 "bySource": dict(idx.execute(
-                    f"SELECT t.source, COUNT(*) FROM {union} t{wsql}"
+                    f"SELECT t.source, COUNT(*) FROM {union} t{wsql_live}"
                     " GROUP BY t.source ORDER BY COUNT(*) DESC", args).fetchall()),
             }
             # 反馈状态（面板 👍/👎 高亮）与"有无真实会话"标记：
@@ -1264,29 +1556,110 @@ def create_app(db_path: Path | None = None):
                 it["conversation_title"] = it.get("conversation_title") or title_
                 it["has_conversation"] = key in titles
                 it["fb_polarity"] = fb_map.get(it.get("unit_id"))
+                # TTL 到期是**派生**字段（服务端算，不让前端各算一遍时区）：
+                # expires_at 是 epoch 秒，0/NULL 都表示永不过期。
+                exp_ = int(it.get("expires_at") or 0)
+                it["expires_at"] = exp_
+                it["expired"] = bool(exp_ and exp_ <= now_ts)
+                # 项目桶（2026-11-14 起 MCP 直写记忆的 conversation_id 是项目编码
+                # `--D-…--`）：给个可读名。否则面板只能显示一长串路径编码，
+                # 或者落到"（MCP 写入 · 无会话）"——用户看不出这条属于哪个项目。
+                cid_ = str(it.get("conversation_id") or "")
+                it["project_name"] = (
+                    session_origin.project_display_name(cid_)
+                    if cid_.startswith("--") else "")
         finally:
             idx.close()
             src.close()
-        return JSONResponse({"items": items, "total": total, "page": page,
-                             "pageSize": page_size, "stats": stats})
+        return JSONResponse({"items": items, "total": total, "allTotal": all_total,
+                             "page": page, "pageSize": page_size, "stats": stats})
+
+    @app.post("/api/memories", summary="网页直接写入一条记忆（MCP 写入 / 手动写入）")
+    def api_memory_write(payload: MemoryWriteIn):
+        """网页写入：两种方式，与「记忆报表 → 检索记忆」的来源筛选口径一致。
+
+        - `source="mcp"`：与 MCP `memory_save` **同一条路径**（`mcp_server._save`）：
+          写召回 units + 蒸馏账本 + 投影/去重；可带 type/topic/TTL，可被 wiki 编译。
+          `model` 记为 `memory_save(web)`，审计 path=http / actor=panel 以区分入口。
+        - `source="manual"`：只写召回 units（`source='memory'`），列表里显示
+          「手动写入」；不进蒸馏账本、不参与 wiki 编译（与历史手动写入一致）。
+        """
+        import time as _time
+
+        from agentmemhub import logs as _logs
+        from agentmemhub.rag.memstore import AGENT_IMPORTANCE_VALUES
+
+        content = (payload.content or "").strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="记忆内容不能为空")
+        src = (payload.source or "").strip().lower()
+        if src not in ("mcp", "manual"):
+            raise HTTPException(status_code=400, detail="source 只能是 mcp 或 manual")
+        importance = (payload.importance or "normal").strip().lower()
+        if importance not in AGENT_IMPORTANCE_VALUES:
+            raise HTTPException(status_code=400,
+                                detail="importance 只能是 high / normal / low")
+        value = AGENT_IMPORTANCE_VALUES[importance]
+        tags = [str(t).strip() for t in (payload.tags or []) if str(t).strip()]
+
+        if src == "mcp":
+            from agentmemhub import mcp_server
+            try:
+                out = mcp_server._save({
+                    "content": content, "importance": importance,
+                    "tags": tags, "topic": payload.topic or "",
+                    "type": payload.type or "fact",
+                    "ttl_days": payload.ttl_days or 0, "_web": True,
+                })
+            except mcp_server._ToolError as e:
+                # 按稳定错误码分类，不按文案里的 imported=0 猜：可重试的“写入未
+                # 生效”也带 imported=0，却绝不是“内容已存在”，不能回 409。
+                if e.code == mcp_server.ERR_DUPLICATE_CONTENT:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="内容与已有记忆相同（幂等去重），未重复写入")
+                if e.code == mcp_server.ERR_MEMORY_WRITE_NOT_EFFECTIVE:
+                    raise HTTPException(status_code=503, detail=str(e))
+                raise HTTPException(status_code=400, detail=str(e))
+            _logs.record(f"网页写入记忆（MCP 路径）：{content[:60]}")
+            return JSONResponse({"ok": True, "source": "mcp", "message": out})
+
+        # 手动写入：只写召回索引 units（与历史上“手动写入”条目同一形态）
+        from agentmemhub import rag_bridge
+        from agentmemhub.mcp_server import _trace_id
+        tid = _trace_id(content)
+        try:
+            resp = rag_bridge.save_memory_trace(
+                content, tid=tid, ts=int(_time.time() * 1000),
+                value=value, priority=value, tags=tags)
+        except Exception as e:                      # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"记忆写入失败：{e}")
+        if int(resp.get("imported", 0) or 0) == 0:
+            raise HTTPException(status_code=409,
+                                detail="内容与已有记忆相同（幂等去重），未重复写入")
+        _logs.record(f"网页手动写入记忆：{tid}（importance={importance}）")
+        return JSONResponse({"ok": True, "source": "manual", "id": tid,
+                             "message": "已写入手动记忆（只进召回索引，不进蒸馏账本/wiki）"})
 
     @app.get("/api/config", summary="统一配置只读视图（含 yaml 注释与生效覆盖）")
     def api_config_view():
         """把 `agentmemhub.yaml` 连同它的注释一起读给面板看。
 
-        设计取舍（2026-10-23）：
-        - **只读**。写 yaml 会丢注释（`yaml.safe_dump` 整篇重写），而本项目的
-          注释恰好承载了"为什么这么配、改了会怎样"；要写就得做文本级定点替换，
-          风险与收益不成比例 —— 面板给「看 + 体检」，改配置仍走编辑器。
-        - 因此也**不拆** `config/` 目录：拆分要动加载路径、全部 `_get` 调用点、
-          文档与测试；而唯一真实痛点（注释丢失）只在「面板写 yaml」时出现，
-          不写就没有该痛点。
-        - `env_overrides` 里标出运行期会被环境变量顶掉的键（`active=True` 时
-          文件里的值**不生效**），避免用户改完发现"没生效"被误判成 bug。
-        - `drift` 是 **example ↔ 本地** 的键集对比（`config_doc.diff_example`）：
-          升级后新增的键、本地已过时的键、以及两边值不同的键。同样只报告、
-          不写文件 —— 拆 `config/` 目录解决不了"人来合并配置"这件事，但这份
-          对比能把它从"手工对照"降级成"按清单确认"。
+        设计变更（2026-12-13，**推翻** 2026-10-23 的"只读"判断）：
+        当初的理由是"写 yaml 会丢注释（`yaml.safe_dump` 整篇重写）"——
+        前半句成立，推论错了：丢注释的是**整篇重排**，不是"写"本身。只要写回走
+        文本级定点替换（`config_doc.set_value`，「行内只换值那一段」），再加三层
+        保护（键白名单 `_CONFIG_META` / 值校验 / 落盘前自检 + `.bak` + 原子写），
+        就能做到"只有那一行变、注释与键顺序全留"。见 `PUT /api/config`。
+
+        仍然**不拆** `config/` 目录：拆目录解决的是"多来源合并"，而本项目已有
+        四种继承形态（内置默认 / 集中式细分覆盖 / 就地覆盖 / 三层），再叠文件级
+        合并会让"这个键到底哪来的"彻底失控。
+
+        `env_overrides` 标出运行期会被环境变量顶掉的键（`active=True` 时文件里的
+        值**不生效**），避免用户改完发现"没生效"被误判成 bug。
+        `drift` 是 **example ↔ 本地** 的键集对比，只报告、不写文件。
+        `schema` 是可编辑键的元数据（未登记的键一律只读）。
         """
         import os as _os
 
@@ -1300,7 +1673,48 @@ def create_app(db_path: Path | None = None):
         # 体检：example ↔ 本地。只报告不改文件 —— 升级后"哪些新键没跟上"
         # 靠人整篇覆盖/手工对照很容易漏，漏了还不报错（键安静地取默认值）。
         d["drift"] = config_doc.diff_example()
-        return JSONResponse(d)
+        from agentmemhub import config as _hub_cfg
+        d["schema"] = _hub_cfg.editable_keys()
+        return JSONResponse(_redact_config_view(d))
+
+    @app.get("/api/config/schema", summary="可编辑配置键的元数据（JSON）")
+    def api_config_schema():
+        """面板据此决定哪些键可以就地编辑、哪些只读、以及要不要提示重启。
+
+        **只暴露元数据，不暴露值** —— 这里没有密钥，前端拿它渲染
+        「可编辑 / 锁定 / 重启生效」三态。未登记的键不在清单里（默认只读）。
+        """
+        from agentmemhub import config as _hub_cfg
+        from agentmemhub import config_write as _cw
+        return JSONResponse({"editable": _hub_cfg.editable_keys(),
+                             "file": str(_cw.resolve_target())})
+
+    @app.put("/api/config", summary="写回一个配置键（定点替换 + 备份 + 落盘前自检）")
+    def api_config_put(payload: ConfigPutIn):
+        """改**一个**键的值：其余字节一个不动，注释与键顺序全留。
+
+        三层保护在 `config_write` 里：键白名单（`_CONFIG_META`，未登记即只读）
+        → 值校验与规范化（类型/范围/enum，且**拒绝换行**：否则一个 `\\n` 就能
+        往配置里插任意键）→ 落盘前自检（整篇仍可解析 + 该键读回等于新值 +
+        行数不变），任一不过就**不写**。写入是「临时文件 → `os.replace`」，
+        原文件先备份成 `<名>.bak`。
+
+        `restart_required=true` 表示"面板自己的进程已按新值重置，但 MCP 服务端 /
+        CLI / wiki 批次要重启才读到" —— 这不是缺陷，是把 yaml 当真相源的代价，
+        UI 必须显式提示（否则会被当成"改了没生效"的 bug）。
+
+        返回 `{ok, changed, path, old_raw, new_raw, restart_required, config_env,
+        file, backup}`；`changed=false` 表示新值与原值相同（文件没动）。
+        """
+        from agentmemhub import config_write as _cw
+        try:
+            return JSONResponse(_cw.write_key(payload.path, payload.value))
+        except _cw.ConfigWriteError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:                  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"配置写回失败：{e}")
 
     @app.get("/api/memories/{mid}", summary="单条记忆详情（含溯源，供 wiki 引用与时间线跳转）")
     def api_memory_detail(mid: int):
@@ -1319,6 +1733,7 @@ def create_app(db_path: Path | None = None):
           "你点的这条其实已经并到另一条了"，而不是以为它凭空消失
         """
         import sqlite3 as _sq
+        import time as _time
 
         from agentmemhub import rag_bridge
         from agentmemhub.distill import DISTILLED_SRC_PREFIX
@@ -1328,10 +1743,22 @@ def create_app(db_path: Path | None = None):
         src = _sq.connect(f"file:{Path(store.db_path).as_posix()}?mode=ro", uri=True)
         src.row_factory = _sq.Row
         try:
+            # 同 `api_memories`：索引库可能还没迁移过（`expires_at` 是 P1b-1 才加的
+            # 列），只读连接改不了表 → 缺列时把 TTL 字段降级成"永不过期"。
+            has_exp = any(r[1] == "expires_at" for r in idx.execute(
+                "PRAGMA table_info(distilled_memories)"))
+            has_ignore = any(r[1] == "wiki_ignore_at" for r in idx.execute(
+                "PRAGMA table_info(distilled_memories)"))
+            exp_sel = " m.expires_at," if has_exp else " 0 AS expires_at,"
+            ignore_sel = (" m.wiki_ignore_at," if has_ignore
+                          else " NULL AS wiki_ignore_at,")
             row = idx.execute(
                 "SELECT m.id, m.source, m.conversation_id, m.slice_key, m.turn_key,"
                 " m.type, m.topic, m.content, m.confidence, m.status, m.dedup_of,"
-                " m.content_hash, m.model, m.created_at, m.wiki_ignore_at,"
+                " m.content_hash, m.model, m.created_at,"
+                + ignore_sel +
+                " m.source_session_id,"
+                + exp_sel +
                 " u.id AS unit_id, v.value AS value, v.manual_value AS manual_value"
                 " FROM distilled_memories m"
                 f" LEFT JOIN units u ON u.src_id = ('{DISTILLED_SRC_PREFIX}' || m.content_hash)"
@@ -1348,17 +1775,85 @@ def create_app(db_path: Path | None = None):
             out["conversation_title"] = (meta["title"] or "") if meta else ""
             out["has_conversation"] = meta is not None
             out["merged_into"] = out["dedup_of"] if out["status"] != "new" else None
+            exp_ = int(out.get("expires_at") or 0)
+            out["expires_at"] = exp_
+            out["expired"] = bool(exp_ and exp_ <= int(_time.time()))
         finally:
             idx.close()
             src.close()
         return JSONResponse(out)
 
+    @app.post("/api/memories/{mid}/expire",
+              summary="取消/续期一条记忆的过期时间（TTL）")
+    def api_memory_expire(mid: int, payload: MemoryExpireIn):
+        """面板「已过期」徽章上的两个动作（P1b-3）。
+
+        到期只影响**召回面与 wiki 编译输入**，账本从不删行 —— 所以"取消过期"
+        不是数据恢复，只是一次 `UPDATE`。两件事值得知道：
+
+        - **续期从当前时刻算**，不叠加旧到期时间（理由见 `MemoryExpireIn`）。
+        - **取消过期后投影不会立刻回来**：`expire_units` 早已把 `units` 里的
+          双投影删掉，`sync` / 下一次增量会按 `_pending_projection` 补回。
+          所以响应带 `needs_reproject`，面板提示"下次增量生效"——而不是
+          假装立刻可召回（那会让用户以为按钮没反应）。
+        """
+        import sqlite3 as _sq
+        import time as _time
+
+        from agentmemhub import logs, rag_bridge
+        from agentmemhub.distill import DISTILLED_SRC_PREFIX
+        st = rag_bridge.settings()
+        conn = _sq.connect(str(st.index_db), timeout=15.0)
+        conn.row_factory = _sq.Row
+        try:
+            # 缺列时明确报错而不是让 SQL 抛 500：建列的迁移只有
+            # `ensure_distill_schema` 会做（`sync` / 增量），得让用户知道跑什么。
+            if not any(r[1] == "expires_at" for r in conn.execute(
+                    "PRAGMA table_info(distilled_memories)")):
+                raise HTTPException(
+                    status_code=503,
+                    detail="记忆索引尚未升级（缺 expires_at 列），先跑一次增量或 `sync`")
+            row = conn.execute(
+                "SELECT m.expires_at, u.id AS unit_id"
+                " FROM distilled_memories m"
+                f" LEFT JOIN units u ON u.src_id = ('{DISTILLED_SRC_PREFIX}'"
+                "  || m.content_hash) WHERE m.id = ?", (mid,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"记忆 #{mid} 不存在")
+            act = (payload.action or "").strip().lower()
+            new: int | None = None
+            if act == "renew":
+                days = int(payload.days or 0)
+                if not 1 <= days <= 3650:
+                    raise HTTPException(status_code=400,
+                                        detail="续期天数须在 1~3650 之间")
+                new = int(_time.time()) + days * 86400
+            elif act != "clear":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"action 只能是 clear 或 renew，收到 {payload.action!r}")
+            conn.execute("UPDATE distilled_memories SET expires_at = ? WHERE id = ?",
+                         (new, mid))
+            conn.commit()
+            needs_reproject = act in ("clear", "renew") and row["unit_id"] is None
+            logs.record(f"记忆 TTL {act}：#{mid} → "
+                        + (f"至 {new}" if new else "永不过期")
+                        + ("（待重新投影）" if needs_reproject else ""))
+            return JSONResponse({"ok": True, "id": mid, "action": act,
+                                 "expires_at": new or 0,
+                                 "needs_reproject": needs_reproject})
+        finally:
+            conn.close()
+
     @app.post("/api/engine/weight", summary="记忆手动加权 ⭐（锁定不衰减）")
     def api_engine_weight(traceId: str = Query(..., description="记忆 id"),
                          value: float | None = Query(default=None,
-                                                     ge=0.0, le=1.0,
-                                                     description="权重 0~1；不传=仅查看当前权重")):
+                                                     gt=0.0, le=1.0,
+                                                     description="权重 (0,1]；0 不是加权而是归档，请走生命周期接口")):
         """手动加权：用户锁定某条记忆的价值分（0~1；不传=清除手动设定）。
+
+        0 不再是“半归档入口”：它会只锁召回层、退不掉 wiki。要归档请走
+        生命周期接口（双层退场）；这里只接受 (0, 1]。
 
         锁定后的分**优先于自动聚合值，且不随时间衰减**——用户意志优先于
         新陈代谢。value 与记忆来源初始分（Agent 主动写入 0.6 / 蒸馏 0.3）
@@ -1412,19 +1907,307 @@ def create_app(db_path: Path | None = None):
                              "traces": traces})
 
     # ------------------------------------------------------------------
+    # 记忆生命周期（M3）：候选 / 归档 / 恢复 / 冲突队列
+    #
+    # ⚠️ 归档与恢复**不复用** `/api/engine/weight`：那个只写 `unit_values`
+    # （退召回层），退不掉 wiki 编译层 —— 正是 `memory-lifecycle.md` §11.5
+    # 踩过的"归档了但 wiki 还在教旧结论"。这里统一经 `agentmemhub/lifecycle.py`，
+    # 与 CLI 共用同一份实现，避免两处口径漂移。
+    # ------------------------------------------------------------------
+
+    def _lifecycle_ids(payload: dict) -> list[int]:
+        raw = payload.get("ids")
+        if not isinstance(raw, list):
+            raise HTTPException(status_code=400, detail="ids 必须是整数数组")
+        try:
+            return [int(x) for x in raw]
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="ids 必须是整数数组")
+
+    def _lifecycle_db():
+        from agentmemhub.paths import index_db
+        return index_db()
+
+    @app.get("/api/lifecycle/summary",
+             summary="记忆生命周期概览（候选/已归档/锁定/冲突）")
+    def api_lifecycle_summary(days: int = Query(default=90, ge=1, le=3650)):
+        """面板顶部的数字条：候选多少、已归档多少、冲突待处置多少。"""
+        from agentmemhub import lifecycle
+        try:
+            return JSONResponse(lifecycle.summary(_lifecycle_db(), days=days))
+        except Exception as e:                      # 索引库不可读 → 503 而非 500
+            raise HTTPException(status_code=503, detail=f"生命周期概览失败：{e}")
+
+    @app.get("/api/lifecycle/stale",
+             summary="生命周期候选清单（已排除归档/锁定，带 tier）")
+    def api_lifecycle_stale(days: int = Query(default=90, ge=1, le=3650),
+                            limit: int = Query(default=200, ge=1, le=2000)):
+        """候选 = 创建满 N 天 + 最近 N 天零命中的记忆，**排除用户已表过态的**。
+
+        `tier` 只有两层（`conflict_old` / `never_hit`）——实测同源记忆价值分
+        完全相同，没有更多可计算区分度（见 `memory-lifecycle.md` §12.3）。
+        """
+        from agentmemhub import lifecycle
+        try:
+            rows = lifecycle.stale_candidates(_lifecycle_db(), days=days,
+                                              limit=limit)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"候选清单失败：{e}")
+        return JSONResponse({"days": days, "count": len(rows), "items": rows})
+
+    @app.post("/api/lifecycle/archive",
+              summary="归档记忆（召回 + wiki 双层退场，可逆）")
+    def api_lifecycle_archive(payload: dict = Body(...)):
+        """body：`{"ids": [unit_id...], "reason": "..."}`
+
+        归档 = `manual_value=0`（召回退场）+ `wiki_ignore_at`（编译退场）
+        + 按 `content_hash` 把双投影**一起锁**。响应是三段式
+        （`changed` / `skipped` / `errors`），**部分失败必须能看见**。
+
+        ⚠️ **不自动触发 wiki 重编**：align 会把它判成 `removed`，下次增量会重编
+        受影响页面 —— 那笔花费由用户在面板上决定什么时候付。
+        """
+        from agentmemhub import lifecycle
+        ids = _lifecycle_ids(payload)
+        try:
+            r = lifecycle.archive_units(_lifecycle_db(), ids, by="panel",
+                                        reason=str(payload.get("reason") or ""))
+        except ValueError as e:                     # 超过 MAX_BATCH
+            raise HTTPException(status_code=400, detail=str(e))
+        return JSONResponse({"ok": not r["errors"], **r})
+
+    @app.post("/api/lifecycle/restore",
+              summary="恢复归档（清 manual_value 与 wiki_ignore_at）")
+    def api_lifecycle_restore(payload: dict = Body(...)):
+        """body：`{"ids": [unit_id...]}`
+
+        恢复后 align 会把该记忆判成 `added`，**下次增量会重编受影响页面**。
+        """
+        from agentmemhub import lifecycle
+        ids = _lifecycle_ids(payload)
+        try:
+            r = lifecycle.restore_units(_lifecycle_db(), ids, by="panel")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return JSONResponse({"ok": not r["errors"], **r})
+
+    @app.get("/api/lifecycle/archived",
+             summary="已归档条目（最近归档在前，供恢复）")
+    def api_lifecycle_archived(limit: int = Query(default=200, ge=1, le=1000)):
+        """`manual_value = 0` 的条目。双投影已去重（保留 `dst_`）。"""
+        from agentmemhub import lifecycle
+        try:
+            rows = lifecycle.archived_units(_lifecycle_db(), limit=limit)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"已归档列表失败：{e}")
+        return JSONResponse({"count": len(rows), "items": rows})
+
+    @app.get("/api/lifecycle/conflicts",
+             summary="冲突队列（带两侧正文摘要与规则证据）")
+    def api_lifecycle_conflicts(
+            status: str = Query(default="open",
+                                description="open / superseded / kept_both / "
+                                            "dismissed；空=全部"),
+            limit: int = Query(default=50, ge=1, le=500)):
+        from agentmemhub import lifecycle
+        try:
+            rows = lifecycle.list_conflicts(_lifecycle_db(), status=status,
+                                            limit=limit)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"冲突列表失败：{e}")
+        return JSONResponse({"status": status, "count": len(rows),
+                             "items": rows})
+
+    @app.post("/api/lifecycle/conflicts/{conflict_id}/resolve",
+              summary="处置一条冲突（superseded / kept_both / dismissed）")
+    def api_lifecycle_resolve(conflict_id: int, payload: dict = Body(...)):
+        """body：`{"action": "...", "reason": "..."}`
+
+        `superseded` 会**归档旧方**（与 `/api/lifecycle/archive` 同一条底层路径）；
+        另外两个只打标记。三者都可逆（归档走恢复接口）。
+        """
+        from agentmemhub import lifecycle
+        action = str(payload.get("action") or "").strip()
+        if action not in ("superseded", "kept_both", "dismissed"):
+            raise HTTPException(
+                status_code=400,
+                detail="action 必须是 superseded / kept_both / dismissed")
+        try:
+            r = lifecycle.resolve_conflict(
+                _lifecycle_db(), conflict_id, action,
+                reason=str(payload.get("reason") or ""), by="panel")
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return JSONResponse(r)
+
+    # ------------------------------------------------------------------
     # 数据操作后台任务（ingest / 写入记忆 / 评分 / 清洗 / 补向量）：耗时
     # 操作放后台线程，前端轮询状态；同一时刻只允许一个任务（避免并发写库）
     # ------------------------------------------------------------------
 
-    @app.post("/api/admin/ingest", summary="采集入库（长任务，默认会话级增量）")
+    @app.get("/api/admin/overview", summary="记忆操作四步现状总览（提取/清洗/蒸馏/写入）")
+    def api_admin_overview():
+        """「记忆操作」四个子页共用的只读现状快照。
+
+        一次聚合：
+        - ingest：开关、各 Agent 来源是否定位到数据源、库内会话数、上次提取
+          水位与计数、按与 run_ingest 相同的口径算出的「新数据预判」；
+        - clean：系统注入事件数（与 clean --dry-run 同源统计）；
+        - distill：蒸馏记忆总数 / 来源分布 / 最近产出时间（索引库只读）；
+        - push：向量化 units 数与健康巡检（engine_request /api/v1/health）。
+
+        每段独立兜底 —— 任一探测失败只让该段为空/带 error，不拖垮整个接口。
+        """
+        import sqlite3
+        from agentmemhub import adapters as _adapters
+        from agentmemhub import engine_api, rag_bridge, watermarks
+        from agentmemhub.config import config as _cfg
+
+        wm_state = watermarks.load_state(_cfg().data_dir)
+        last_ingest = wm_state.get("last_ingest") or {}
+        wm_sources = last_ingest.get("sources") or {}
+        consumed = wm_state.get("consumed") or {}
+
+        # ---- 提取 ----
+        ingest: dict[str, Any] = {
+            "enabled": bool(getattr(_cfg(), "ingest_enabled", True)),
+            "sources": [], "located": 0, "total": 0,
+        }
+        stored: dict[str, dict[str, float]] = {}
+        store = Store()
+        try:
+            for row in store.list_conversations():
+                stored.setdefault(row["source"], {})[str(row["id"])] = float(row["updated_at"] or 0)
+        finally:
+            store.close()
+        try:
+            all_adapters = list(_adapters.all_adapters())
+        except Exception:
+            all_adapters = []
+        ingest["total"] = len(all_adapters)
+        for a in all_adapters:
+            src = a.source
+            hist = wm_sources.get(src) or {}
+            item: dict[str, Any] = {
+                "source": src, "label": getattr(a, "label", "") or src,
+                "located": False, "path": "", "convCount": len(stored.get(src) or {}),
+                "lastTs": hist.get("ts"), "lastCounts": hist.get("counts"),
+                "pending": None, "pendingState": "unlocated",
+            }
+            try:
+                p = a.locate()
+            except Exception:
+                p = None
+            if p is not None:
+                item["located"] = True
+                item["path"] = str(p)
+                ingest["located"] += 1
+                wm_ts = float(hist.get("ts") or 0)
+                try:
+                    fresh = a.source_freshness(p)
+                    listed = a.list_sessions(p)
+                except Exception:
+                    fresh = None
+                    listed = None
+                force = bool(fresh is not None and wm_ts and fresh > wm_ts + 1.0)
+                if listed is None or force:
+                    item["pendingState"] = "full"
+                else:
+                    plan = {"added": 0, "updated": 0}
+                    known_ts = stored.get(src) or {}
+                    for entry in listed:
+                        sid = str(entry.get("id"))
+                        ts = entry.get("updated_at") or 0
+                        if sid not in known_ts:
+                            plan["added"] += 1
+                        elif ts > known_ts[sid] + 5.0:   # 与 cli._MTIME_TOL 同口径
+                            plan["updated"] += 1
+                    item["pending"] = plan
+                    item["pendingState"] = (
+                        "updates" if (plan["added"] or plan["updated"]) else "none")
+            ingest["sources"].append(item)
+
+        # ---- 清洗 ----
+        clean: dict[str, Any] = {"total": 0, "convs": 0, "sources": [],
+                                 "lastTs": consumed.get("clean")}
+        store = Store()
+        try:
+            rows = store.system_event_counts()
+            clean["sources"] = [
+                {"source": r["source"], "n": int(r["n"] or 0), "convs": int(r["convs"] or 0)}
+                for r in rows]
+            clean["total"] = sum(s["n"] for s in clean["sources"])
+            clean["convs"] = sum(s["convs"] for s in clean["sources"])
+        finally:
+            store.close()
+
+        # ---- 蒸馏 / 写入 ----
+        distill: dict[str, Any] = {"memories": 0, "sources": [],
+                                   "maxCreatedAt": None, "ok": False}
+        push: dict[str, Any] = {"units": 0, "coverage": None, "engineOnline": False,
+                                "healthy": None, "lastTs": consumed.get("push")}
+        try:
+            db = Path(rag_bridge.settings().index_db)
+            conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                distill["memories"] = int(conn.execute(
+                    "SELECT COUNT(*) FROM distilled_memories").fetchone()[0] or 0)
+                distill["sources"] = [
+                    {"source": r[0] or "", "n": int(r[1] or 0)}
+                    for r in conn.execute(
+                        "SELECT source, COUNT(*) FROM distilled_memories "
+                        "GROUP BY source ORDER BY COUNT(*) DESC").fetchall()]
+                distill["maxCreatedAt"] = conn.execute(
+                    "SELECT MAX(created_at) FROM distilled_memories").fetchone()[0]
+                distill["ok"] = True
+            finally:
+                conn.close()
+        except Exception as e:
+            distill["error"] = str(e)
+
+        try:
+            st = engine_api.daemon_status()
+            push["engineOnline"] = bool(st.get("online"))
+            sm = st.get("summary") or {}
+            push["units"] = int(sm.get("traces") or 0)
+            push["coverage"] = sm.get("coverage")
+            if push["engineOnline"]:
+                h = engine_api.engine_request("GET", "/api/v1/health", timeout=15)
+                push["healthy"] = bool(h.get("healthy", h.get("ok")))
+                push["units"] = int(h.get("units") or push["units"])
+                push["issues"] = list(h.get("issues") or [])
+        except Exception as e:
+            push["error"] = str(e)
+
+        return JSONResponse({"ingest": ingest, "clean": clean,
+                             "distill": distill, "push": push})
+
+    @app.post("/api/admin/ingest", summary="提取会话入库（长任务，默认会话级增量）")
     def api_admin_ingest(source: str = Query(default="", description="限定某个 Agent 来源（留空=全部）"),
+                         sources: str = Query(default="", description="逗号分隔的 Agent 来源列表（给定时优先于 source）"),
+                         full: bool = Query(default=False, description="整源重扫（忽略会话级增量）"),
                          signature: str = Query(default="", description="并发签名（防止重复提交）")):
         from agentmemhub import adapters, cli
         from agentmemhub import logs
         from agentmemhub.web import tasks
-        name = f"提取会话入库{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(
-            name, _run_ingest_fn(cli, adapters, source, signature)))
+        known = [a.source for a in adapters.all_adapters()]
+        if sources.strip():
+            picked = [s.strip() for s in sources.split(",") if s.strip()]
+        elif source.strip():
+            picked = [source.strip()]
+        else:
+            picked = []
+        unknown = [s for s in picked if known and s not in known]
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail=f"未知的 Agent 来源：{'、'.join(unknown)}")
+        parts = ([f"全量重扫·{'、'.join(picked)}"] if (full and picked)
+                 else (["全量重扫"] if full else ([f"{'、'.join(picked)}"] if picked else [])))
+        name = f"提取会话{'（' + '|'.join(parts) + '）' if parts else ''}"
+        job = _submit_no_cancel(name, _logged_task(
+            name, _run_ingest_fn(cli, adapters, picked, signature, full)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
         logs.record(f"提交任务：{name}（id={job['id']}）")
@@ -1439,7 +2222,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"写入记忆索引{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(name, _run_push_fn(cli, source)))
+        job = _submit_no_cancel(name, _logged_task(name, _run_push_fn(cli, source)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
         logs.record(f"提交任务：{name}（id={job['id']}）")
@@ -1476,7 +2259,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"自动评分历史记忆{'（上限 ' + str(limit) + ' 条）' if limit else ''}"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_score_fn(cli, limit, dryRun)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1490,7 +2273,7 @@ def create_app(db_path: Path | None = None):
         from agentmemhub import logs
         from agentmemhub.web import tasks
         name = f"清洗注入数据{'（' + source + '）' if source else ''}"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_clean_fn(cli, source)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1503,7 +2286,7 @@ def create_app(db_path: Path | None = None):
         from agentmemhub import logs
         from agentmemhub.web import tasks
         name = f"批量排除记忆（{len(body.items)} 个会话）"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_exclude_fn(body.items, body.turn_key)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1526,7 +2309,7 @@ def create_app(db_path: Path | None = None):
                 detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = ("记忆蒸馏" + ("（预览）" if dryRun else "")
                 + (f"（{source}）" if source else ""))
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_distill_fn(source, limit, dryRun)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1535,7 +2318,7 @@ def create_app(db_path: Path | None = None):
 
     @app.post("/api/admin/rebuild", summary="补 / 重建向量（长任务）")
     def api_admin_rebuild(mode: str = Query(default="repair",
-                                            pattern="^(repair|rebuild)$",
+                                            pattern="^(repair)$",
                                             description="repair=只补缺失向量；rebuild=全量重算")):
         """补向量：给缺向量的记忆补嵌（后台任务，逐轮进度）。"""
         from agentmemhub import logs, engine_api
@@ -1543,7 +2326,7 @@ def create_app(db_path: Path | None = None):
         if engine_api.auth_state() is None:
             raise HTTPException(status_code=503, detail="记忆索引不可用（检查 database/session_rag.db 与 models/）")
         name = f"补向量（{mode}）"
-        job = tasks.submit(name, _logged_task(name, _run_rebuild_fn(mode)))
+        job = _submit_no_cancel(name, _logged_task(name, _run_rebuild_fn(mode)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
         logs.record(f"提交任务：{name}（id={job['id']}）")
@@ -1598,6 +2381,7 @@ def create_app(db_path: Path | None = None):
         调用方应直接提示用户去处理，而不是继续补跑。
         """
         from agentmemhub import wiki
+        out = _wiki_out_guard_any(out)
         return JSONResponse(wiki.failures_summary(out, stage))
 
     @app.post("/api/wiki/retry", summary="定向补跑 wiki 失败项（长任务）")
@@ -1615,8 +2399,11 @@ def create_app(db_path: Path | None = None):
         if stage == "l2" and not src:
             raise HTTPException(status_code=400,
                                 detail="第二级补跑需要 src（第一级产出目录）")
+        out = _wiki_out_guard_any(out)
+        if src:
+            src = _wiki_out_guard(src, "out_l1")
         name = f"LLM Wiki 补跑失败项（{stage or '全部'}）"
-        job = tasks.submit(name, _logged_task(
+        job = _submit_no_cancel(name, _logged_task(
             name, _run_wiki_retry_fn(out, stage, src, workers)))
         if job is None:
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
@@ -1641,6 +2428,14 @@ def create_app(db_path: Path | None = None):
         三者都不给则按配置的 `wiki.out_l1` / `wiki.out_l2` 解析。
         """
         from agentmemhub import wiki
+        if out:
+            out = _wiki_out_guard_any(out)
+        if l1:
+            l1 = _wiki_out_guard(l1, "out_l1")
+        if l2:
+            l2 = _wiki_out_guard(l2, "out_l2")
+        if db:
+            db = _wiki_db_guard(db)
         return JSONResponse(wiki.align(out, stage, db, l1_dir=l1, l2_dir=l2))
 
     # ---- 待更新记忆的查看与删除（软删除=不进 wiki；硬删除=真删）----------
@@ -1653,6 +2448,10 @@ def create_app(db_path: Path | None = None):
     def api_wiki_pending(out: str = Query(default="", description="L1 产出目录；留空=用配置 wiki.out_l1"),
                          limit: int = Query(default=0, ge=0, description="最多返回几条（0=全部）")):
         from agentmemhub import wiki_pending
+        # 省略 out 才表示“用配置”；一旦显式传入，就必须与其它 wiki 端点一样
+        # 受产物根守卫约束。缺少这道闸时，伪造 manifest 能把整库记忆算成 added。
+        if out:
+            out = _wiki_out_guard_any(out)
         return JSONResponse(wiki_pending.pending(l1_dir=out, limit=limit))
 
     @app.post("/api/wiki/pending/drop", summary="删除待更新的记忆（soft=不进 wiki / hard=真删）")
@@ -1669,15 +2468,20 @@ def create_app(db_path: Path | None = None):
             ids = [int(x) for x in (payload.get("ids") or [])]
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="ids 必须是整数数组")
+        out = str(payload.get("out") or "")
+        if out:
+            out = _wiki_out_guard_any(out)
         return JSONResponse(wiki_pending.drop(
             ids=ids, mode=str(payload.get("mode") or "soft"),
             confirm=bool(payload.get("confirm")),
-            l1_dir=str(payload.get("out") or "")))
+            l1_dir=out))
 
     @app.get("/api/wiki/pending/ignored", summary="已软删除（不进 wiki）的记忆")
     def api_wiki_pending_ignored(out: str = Query(default=""),
                                  limit: int = Query(default=0, ge=0)):
         from agentmemhub import wiki_pending
+        if out:
+            out = _wiki_out_guard_any(out)
         return JSONResponse(wiki_pending.ignored(l1_dir=out, limit=limit))
 
     @app.post("/api/wiki/pending/restore", summary="取消软删除（重新变回待更新）")
@@ -1688,8 +2492,11 @@ def create_app(db_path: Path | None = None):
             ids = [int(x) for x in (payload.get("ids") or [])]
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="ids 必须是整数数组")
+        out = str(payload.get("out") or "")
+        if out:
+            out = _wiki_out_guard_any(out)
         return JSONResponse(wiki_pending.restore(ids=ids,
-                                                 l1_dir=str(payload.get("out") or "")))
+                                                 l1_dir=out))
 
     @app.post("/api/wiki/update", summary="增量更新 wiki（长任务：只重编脏会话与受影响域）")
     def api_wiki_update(l1: str = Query(..., description="第一级产出目录"),
@@ -1783,12 +2590,41 @@ def create_app(db_path: Path | None = None):
 
     @app.post("/api/wiki/trigger/run", summary="手动执行一次触发检测（可强制）")
     def api_wiki_trigger_run(force: bool = Query(default=False, description="绕过规则强制更新")):
-        """立即做一次检测；命中规则（或 force）则执行增量更新（同步，分钟级）。
+        """立即做一次检测；命中规则（或 force）后在后台任务中执行增量更新。
 
-        常规触发挂在蒸馏写入时，此接口用于手动补一次。
+        规则判定可能触发可达几十分钟的编译，绝不能占住请求线程（前端 60s
+        超时后只会报“失败”，后端却仍在跑）。统一提交全局任务槽并返回 job。
         """
         from agentmemhub import wiki_triggers
-        return JSONResponse(wiki_triggers.run_manual(force=force))
+        from agentmemhub.web import tasks
+
+        def _run(emit, _meta):
+            import json as _j
+            emit("开始手动触发检测…")
+            r = wiki_triggers.run_manual(force=force)
+            emit("检测完成：" + str(r.get("action") or r.get("message") or "ok"))
+            return _j.dumps(r, ensure_ascii=False, default=str)
+
+        job = tasks.submit("手动触发 wiki 更新", _logged_task("手动触发 wiki 更新", _run),
+                           timeout_s=7200)
+        if job is None:
+            raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成")
+        return JSONResponse({"job": job})
+
+    @app.post("/api/wiki/trigger/stop", summary="请求停止正在进行的 wiki 更新（阶段边界生效）")
+    def api_wiki_trigger_stop():
+        """置跨进程取消旗标；`wiki.update()` 在下个阶段边界收工。
+
+        自动触发跑在 MCP 写入钩子线程、手动触发检测同步跑在请求线程 —— 都不在
+        `web.tasks._CURRENT` 里，`/api/admin/job/cancel` 管不到它们。**不硬杀**：
+        已写的页面和基线按 `wiki.update()` 的取消语义处理，下轮增量重算。
+        """
+        from agentmemhub import logs, wiki_triggers
+        out = wiki_triggers.request_stop()
+        if not out.get("ok"):
+            raise HTTPException(status_code=409, detail=out.get("reason") or "无法请求停止")
+        logs.record("请求停止 wiki 更新（下一个阶段边界收工）")
+        return JSONResponse(out)
 
     # ---- 离线批处理（MiMo Batch API）----
     # 装配与动作都在 `agentmemhub/batch_ops.py`（与 CLI 共用），这里只做"HTTP 语义 +
@@ -1905,22 +2741,27 @@ def create_app(db_path: Path | None = None):
             snapshot_id: str = Query(..., description="目标快照 id（见 /api/snapshots）"),
             wiki_only: bool = Query(default=False, description="只回滚 wiki 产物"),
             db_only: bool = Query(default=False, description="只回滚索引库")):
-        """回滚 = 索引库整库覆盖 + wiki 产物目录整体替换（先自动保存当前状态
-        为保护快照，防误恢复不可逆）。
+        """回滚 = SQLite 在线 backup 恢复索引库 + wiki 目录暂存后整体换名；
+        动手前先自动保存当前状态为保护快照。
 
-        ⚠️ 回滚会覆盖索引库文件——执行前请确保 MCP server 无并发写入；
-        面板 serve 自身持有的是短连接，后台任务内执行安全。"""
+        在线恢复由 SQLite 协调 WAL/锁，真冲突返回 BUSY，不以 -wal/-shm
+        文件存在与否猜占用，也没有 force 绕过入口。"""
         from agentmemhub import snapshot
         from agentmemhub.web import tasks
+
+        if wiki_only and db_only:
+            raise HTTPException(
+                status_code=400,
+                detail="wiki_only 与 db_only 互斥；只给一个，或都不给（= 全部回滚）")
 
         def _do(emit, meta) -> str:
             import json as _j
             emit(f"回滚到快照 {snapshot_id} …")
-            # force=True：面板**自己**就长期持有索引库连接，`_assert_db_idle`
-            # 必然判"被占用"。面板侧的并发保护靠 tasks 单槽互斥（同一时刻
-            # 只有一个长任务在跑），不靠这道闸。
-            r = snapshot.restore(snapshot_id, wiki_only=wiki_only, db_only=db_only,
-                                 force=True)
+            # 不替换库文件、也无 force：SQLite backup API 正常走锁与 WAL，
+            # 不会把别人旧连接里的页缓存变成静默混合库。
+            r = snapshot.restore(snapshot_id, wiki_only=wiki_only, db_only=db_only)
+            if not r.get("restored"):
+                raise RuntimeError("回滚没有恢复任何部件")
             emit(f"已恢复：{r['restored']}")
             return _j.dumps(r, ensure_ascii=False)
 
@@ -2127,4 +2968,3 @@ def create_app(db_path: Path | None = None):
         app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")
 
     return app
-

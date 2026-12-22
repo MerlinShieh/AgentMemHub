@@ -45,6 +45,11 @@ CONFIDENCES = ("high", "medium", "low")
 #: 注意：只有 new/similar 会进入 units —— 见 `_pending_projection`。
 MEMORY_STATUSES = ("new", "similar", "duplicate", "merged")
 
+#: `ttl_days` 上限（天）。设计见 `memory-lifecycle.md` §15。
+#: 为什么要有上限：TTL 的意义是"这条只短期有效"，超过 10 年的声明等于永不过期，
+#: 不如不传 —— 而放行一个荒谬值只会让库里出现"2099 年过期"这种没人看得懂的记录。
+MAX_TTL_DAYS = 3650
+
 #: units.role 的蒸馏取值 —— 刻意**不占用 units.source**：蒸馏投影沿用原会话的
 #: source/conversation_id，使既有的排除（memory_exclusions）、删除
 #: （delete_units_for_conversation）与召回侧 exclude_session 全部天然生效；
@@ -86,6 +91,7 @@ CREATE TABLE IF NOT EXISTS distilled_memories(
     model            TEXT,
     merged_from_json TEXT,
     created_at       INTEGER NOT NULL,
+    source_session_id TEXT,
     UNIQUE(source, conversation_id, content_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_dm_conv   ON distilled_memories(source, conversation_id);
@@ -109,6 +115,37 @@ def ensure_distill_schema(conn: sqlite3.Connection) -> None:
     if "wiki_ignore_at" not in cols:
         conn.execute(
             "ALTER TABLE distilled_memories ADD COLUMN wiki_ignore_at INTEGER")
+    # source_session_id：**真实来源会话**（`dsh:<会话 ID>` / `claude:<id>` …）。
+    #
+    # 与 `conversation_id` 的区别是这次改造的全部要点：
+    # `conversation_id` 是**虚拟分桶**（`direct-YYYY-MM-DD`），只为把 wiki L1
+    # 的脏单位切小（见 `_direct_bucket()` 的背景说明），**不代表真实会话**；
+    # 本列才回答"这条记忆是从哪个会话写出来的"。两者必须并存——
+    # 一旦拿本列去替换 conversation_id，所有直写记忆会重新挤回少数几个大桶，
+    # 立刻回到"一条新记忆触发 84 页重编"的老问题（实测近 30 倍放大）。
+    # 所以本列**只做溯源标签**，不参与分组、不参与召回排序。
+    if "source_session_id" not in cols:
+        conn.execute(
+            "ALTER TABLE distilled_memories ADD COLUMN source_session_id TEXT")
+    # expires_at：**TTL 显式过期**（2026-12-13，设计见 memory-lifecycle.md §15）。
+    #
+    # 与 `wiki_ignore_at`（不进 wiki）严格区分，两者是**正交**的两个维度：
+    #   `wiki_ignore_at` → 不进 wiki，但**仍然召回**
+    #   `expires_at`     → 到期**退出召回 + 退出 wiki**，但**行永远不删**（可恢复）
+    # 用 `0`/`NULL` 表示永不过期，所以判到期一律写
+    # `expires_at > 0 AND expires_at <= now`。别简写成 `<= now` —— 那会把
+    # 全部"没设 TTL"的记忆（默认值 0）一次判成过期，等于清库。
+    if "expires_at" not in cols:
+        conn.execute(
+            "ALTER TABLE distilled_memories ADD COLUMN expires_at INTEGER")
+    # 到期会删 units（可重建），但用户权重/反馈不能随之丢：退场前把价值
+    # 快照到账本，续期重新投影时再装回新 unit id。
+    for _col, _typ in (("saved_value", "REAL"),
+                       ("saved_manual_value", "REAL"),
+                       ("saved_priority", "REAL")):
+        if _col not in cols:
+            conn.execute(
+                f"ALTER TABLE distilled_memories ADD COLUMN {_col} {_typ}")
     conn.commit()
 
 
@@ -646,6 +683,7 @@ def _audit_memory_write(*, memory_id: int | None, content: str, content_hash: st
                         source: str, conversation_id: str, type_: str,
                         confidence: str, result: str, slice_key: str = "",
                         topic: str | None = None, path: str = "",
+                        source_session_id: str = "",
                         extra: dict | None = None) -> None:
     """把一次记忆**落表**记进 `logs/memory.log`（审计旁路，失败绝不影响落库）。
 
@@ -666,6 +704,10 @@ def _audit_memory_write(*, memory_id: int | None, content: str, content_hash: st
         }
         if path:
             entry["path"] = path
+        # 来源会话单独成一列（不塞进 extra）：memory.log 是**唯一**能统计
+        # "填充率 / 是调用方传的还是推断的"的地方，字段名必须稳定。
+        if source_session_id:
+            entry["source_session_id"] = source_session_id
         if extra:
             entry.update(extra)
         logs.audit_memory(entry)
@@ -803,12 +845,43 @@ def _direct_bucket_policy() -> str:
         return DIRECT_BUCKET_DEFAULT
 
 
+def prepare_direct_memory(content: str, *, type_: str = "fact",
+                          confidence: str = "medium",
+                          ttl_days: int = 0) -> tuple[str, int]:
+    """在写任何表之前校验 MCP/面板直写参数，返回（规范正文，TTL 天数）。
+
+    过去这一步藏在 `save_direct_memory` 内部，而调用方先写了 units：非法
+    type/TTL 抛错被外层捕获后仍返回 imported=1，留下“召回有、账本无、TTL
+    失效”的半条记忆。现在入口先调用这里，失败时一行都不写。
+    """
+    if type_ not in MEMORY_TYPES:
+        raise ValueError(f"type 非法：{type_!r}（允许 {MEMORY_TYPES}）")
+    if confidence not in CONFIDENCES:
+        raise ValueError(f"confidence 非法：{confidence!r}（允许 {CONFIDENCES}）")
+    from agentmemhub.memory_identity import canonical_text
+    text = canonical_text(content)
+    ttl = 0
+    if ttl_days:
+        try:
+            ttl = int(ttl_days)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"ttl_days 非法：{ttl_days!r}（应为 >= 0 的整数）") from None
+        if ttl < 0 or ttl > MAX_TTL_DAYS:
+            raise ValueError(
+                f"ttl_days 越界：{ttl}（允许 0-{MAX_TTL_DAYS} 天）")
+    return text, ttl
+
+
 def save_direct_memory(idx: sqlite3.Connection, *, content: str,
                        type_: str = "fact", confidence: str = "medium",
                        topic: str | None = None, model: str = "",
                        source: str = "mcp", conversation_id: str = "",
                        slice_key: str = "", created_at: int | None = None,
                        bucket: str | None = None,
+                       source_session_id: str = "",
+                       source_project: str = "",
+                       ttl_days: int = 0,
                        audit_extra: dict | None = None) -> str:
     """Agent 直写记忆落蒸馏表（`memory_save` 的 wiki/报表可见性缺口修复）。
 
@@ -826,26 +899,41 @@ def save_direct_memory(idx: sqlite3.Connection, *, content: str,
     (source, conversation_id, content_hash) 查，同一条结论隔天再写就会**重复入库**
     （库里两行、wiki 两处引用）。唯一索引仍是三列（历史口径不动），查重前移即可。
 
+    `source_session_id`（`dsh:<会话 ID>` 这类）是**真实来源会话**，与上面按日
+    分桶的 `conversation_id` 是两回事：前者只为溯源，后者只为切小 wiki 脏单位。
+    空值合法（拿不到就留空，不猜）。内容已存在（duplicate）时**不覆盖**旧来源
+    —— 首次写入的那一刻才是"它从哪来"的权威答案。
+
+    `ttl_days` 是**显式过期**（设计见 `memory-lifecycle.md` §15）：缺省 `0` = 永不过期，
+    与"按日分桶"和"来源会话"都无关，是第三个正交维度。到期只退出召回与 wiki，
+    **行永远不删**（可恢复）。上限 `MAX_TTL_DAYS`，越界与负数**直接抛**而不静默降级
+    —— 静默降级会让"我设了 7 天"悄悄变成"永久有效"，且没人能发现。
+
     返回 "inserted" | "revived" | "duplicate"；投影不在此处做（units 向量由
     下一次蒸馏的 S4 阶段统一补齐，`_pending_projection` 会捞到 status='new'）。
     抛出 ValueError 表示字段非法/无实质内容，调用方决定是否吞掉。
     """
+    content, ttl_days = prepare_direct_memory(
+        content, type_=type_, confidence=confidence, ttl_days=ttl_days)
     from agentmemhub import sanitize
-    if type_ not in MEMORY_TYPES:
-        raise ValueError(f"type 非法：{type_!r}（允许 {MEMORY_TYPES}）")
-    if confidence not in CONFIDENCES:
-        raise ValueError(f"confidence 非法：{confidence!r}（允许 {CONFIDENCES}）")
-    content, findings = sanitize.redact(" ".join((content or "").split()))
-    if findings:
-        pass                                    # 直写场景：脱敏后继续（内容是 Agent 精炼过的）
     if not sanitize.has_substance(content):
         raise ValueError("脱敏后无实质内容，拒绝入库")
     ensure_distill_schema(idx)
-    h = fingerprint(content)
+    from agentmemhub.memory_identity import canonical_hash
+    h = canonical_hash(content)
     ts = int(created_at or time.time())
-    # 会话归属：显式指定优先；否则按 `bucket` 策略分桶（默认按自然日）
-    cid = conversation_id or _direct_bucket(ts, bucket if bucket is not None
-                                            else _direct_bucket_policy())
+    # TTL → 绝对到期时刻（epoch 秒）。传 0 / 不传都落 NULL（= 永不过期）。
+    expires_at: int | None = (ts + ttl_days * 86400) if ttl_days else None
+    # 会话归属（= wiki L1 的编译单位），优先级：
+    #   ① 显式 conversation_id（调用方明确指定，最高）
+    #   ② source_project（项目编码，如 `--D-work-AgentMemHub--`）
+    #   ③ 回退 `_direct_bucket()` 按日分桶
+    # 为什么项目优先于按日：同项目的记忆必须在**同一个 L1 页**里，否则相似内容
+    # 在编译时彼此看不见（实测 254 条 MCP 记忆里 159 条被判 similar 却无法合并）。
+    # 按日分桶只在拿不到项目时作为兜底，避免写入失败。
+    cid = (conversation_id or source_project
+           or _direct_bucket(ts, bucket if bucket is not None
+                             else _direct_bucket_policy()))
     with idx:
         # **跨分桶查重**（理由见 docstring）：只在同会话内查的话，隔天重写同一条
         # 结论会插第二行 —— 分桶把"同一内容"分散到不同 cid，必须前移到全局口径。
@@ -855,34 +943,47 @@ def save_direct_memory(idx: sqlite3.Connection, *, content: str,
             (source, h)).fetchone()
         if exist:
             if exist[1] in ("merged", "duplicate"):
+                # 复活时补来源会话：COALESCE 让「本次没拿到（空串）」保留旧值，
+                # 不会被一次缺参的写入抹掉已有的溯源信息。
                 idx.execute(
                     "UPDATE distilled_memories SET status='new', type=?,"
-                    " confidence=?, created_at=? WHERE id=?",
-                    (type_, confidence, ts, exist[0]))
+                    " confidence=?, created_at=?,"
+                    " source_session_id=COALESCE(?, source_session_id),"
+                    # 只有本次带了 ttl 才刷新到期时刻 —— 一次缺参的写入**不能**
+                    # 撤销已有的过期声明，否则"再写一次 = 续期"会变成"永久有效"。
+                    " expires_at=CASE WHEN ? IS NOT NULL THEN ? ELSE expires_at END"
+                    " WHERE id=?",
+                    (type_, confidence, ts, source_session_id or None,
+                     expires_at, expires_at, exist[0]))
                 _audit_memory_write(
                     memory_id=exist[0], content=content, content_hash=h,
                     source=source, conversation_id=cid,
                     type_=type_, confidence=confidence, result="revived",
-                    slice_key=slice_key, topic=topic, extra=audit_extra)
+                    slice_key=slice_key, topic=topic, extra=audit_extra,
+                    source_session_id=source_session_id)
                 return "revived"
             _audit_memory_write(
                 memory_id=exist[0], content=content, content_hash=h,
                 source=source, conversation_id=cid,
                 type_=type_, confidence=confidence, result="duplicate",
-                slice_key=slice_key, topic=topic, extra=audit_extra)
+                slice_key=slice_key, topic=topic, extra=audit_extra,
+                source_session_id=source_session_id)
             return "duplicate"
         cur = idx.execute(
             "INSERT INTO distilled_memories"
             "(source, conversation_id, slice_key, turn_key, type, topic,"
             " content, confidence, status, content_hash, prompt_ver, model,"
-            " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " created_at, source_session_id, expires_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (source, cid, slice_key, None, type_, topic, content,
-             confidence, "new", h, PROMPT_VER, model, ts))
+             confidence, "new", h, PROMPT_VER, model, ts,
+             source_session_id or None, expires_at))
         _audit_memory_write(
             memory_id=cur.lastrowid, content=content, content_hash=h,
             source=source, conversation_id=cid, type_=type_,
             confidence=confidence, result="inserted", slice_key=slice_key,
-            topic=topic, extra=audit_extra)
+            topic=topic, extra=audit_extra,
+            source_session_id=source_session_id)
         return "inserted"
 
 
@@ -1220,7 +1321,7 @@ def run_distill(settings, *, source: str = "", only=None, limit: int = 0,
         "memories_new": 0, "sanitized": 0, "dropped": 0,
         "merged": 0, "merge_skipped": 0, "merge_failed": 0, "merge_seconds": 0.0,
         "projected": 0, "similar": 0, "duplicate": 0,
-        "purged_stale": 0, "reclaimed": 0, "backfilled": 0,
+        "purged_stale": 0, "reclaimed": 0, "expired": 0, "backfilled": 0,
         "seconds": 0.0, "dry_run": dry_run, "prompt_ver": prompt_ver,
         "model": client.cfg.model, "samples": [],
     }
@@ -1349,6 +1450,15 @@ def run_distill(settings, *, source: str = "", only=None, limit: int = 0,
             if rc:
                 stats["reclaimed"] += rc
                 emit(f"回收已归档条目的滞留投影 {rc} 条")
+
+        # 同理回收**已过期**条目的投影（TTL）：与「已归档」是同一类
+        # "该退场了但投影还留着"，所以放在同一处、同一时机。
+        # 幂等（无过期条目时零写入），见 docs/memory-lifecycle.md §15.4。
+        if not dry_run:
+            ex = expire_units(idx)
+            if ex["removed"]:
+                stats["expired"] += ex["removed"]
+                emit(f"回收已过期条目的投影 {ex['removed']} 条")
 
         # ── 阶段 D：跨会话去重 + 投影进 units（走既有六路通道召回）──
         if not dry_run:
@@ -1605,7 +1715,8 @@ def _project_one(idx: sqlite3.Connection, m: dict, vec: np.ndarray,
     **每个**配置模型里都有向量，否则多模型召回会静默少一路通道。
     """
     from agentmemhub.rag.ingest import put_vecs
-    src_id = DISTILLED_SRC_PREFIX + (m.get("content_hash") or fingerprint(m["content"]))
+    mem_hash = m.get("content_hash") or fingerprint(m["content"])
+    src_id = DISTILLED_SRC_PREFIX + mem_hash
     # 本函数要写 origin（来源维度）——列不存在时先幂等补列（极简测试库/老库）。
     # 用 PRAGMA 判断而非无条件调用：批量投影时不希望每行都做一次全量补列。
     _cols = {r[1] for r in idx.execute("PRAGMA table_info(units)")}
@@ -1632,19 +1743,21 @@ def _project_one(idx: sqlite3.Connection, m: dict, vec: np.ndarray,
         uid = int(existing[0])
         idx.execute(
             "UPDATE units SET text=?, chars=?, title=?, turn_key=?, time=?,"
-            " origin=?, updated_at=? WHERE id=?",
+            " origin=?, updated_at=?, memory_hash=? WHERE id=?",
             (body, len(body), title, m.get("turn_key"), origin_time,
-             origin, int(time.time()), uid))
+             origin, int(time.time()), mem_hash, uid))
         # 自愈：旧版本投影的记忆可能缺来源初始分（列后加/逻辑后补），幂等补上
         ensure_base_value(idx, uid, BASE_VALUE_DISTILLED)
+        _restore_saved_value(idx, int(m["id"]), uid)
     else:
         uid = int(idx.execute(
             "INSERT INTO units(source, conversation_id, seq, role, turn_key,"
-            " src_id, time, title, text, chars, origin, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            " src_id, time, title, text, chars, origin, updated_at, memory_hash)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (m["source"], m["conversation_id"], -abs(int(m["id"])),
              DISTILLED_ROLE, m.get("turn_key"), src_id, origin_time, title,
-             body, len(body), origin, int(time.time()))).lastrowid)
+             body, len(body), origin, int(time.time()), mem_hash)).lastrowid)
+        _restore_saved_value(idx, int(m["id"]), uid)
     # 来源初始分：按来源语义区分 —— Agent 主动写入（0.6，有明确人工意图）
     # 高于离线蒸馏（0.3，默认中等靠使用升降）。直写记忆被错当蒸馏产物压到
     # 0.3 会系统性低估用户亲自保存的内容（实测反馈）。
@@ -1654,6 +1767,29 @@ def _project_one(idx: sqlite3.Connection, m: dict, vec: np.ndarray,
     # 缺这一行，而 ingest 的候选来自源库 events、补不上 units 里的行。
     put_vecs(idx, uid, [(spec, vec)] + list(extra or ()))
     return uid
+
+
+def _restore_saved_value(idx: sqlite3.Connection, memory_id: int, unit_id: int) -> None:
+    """TTL 退场时快照的价值装回新投影；没有快照（正常首次投影）就跳过。"""
+    try:
+        row = idx.execute(
+            "SELECT saved_value, saved_manual_value, saved_priority"
+            " FROM distilled_memories WHERE id=?", (int(memory_id),)).fetchone()
+    except sqlite3.OperationalError:
+        return
+    if not row or (row[0] is None and row[1] is None):
+        return
+    idx.execute(
+        "INSERT OR IGNORE INTO unit_values(unit_id, value, r_human, priority,"
+        " updated_at) VALUES(?,?,NULL,?,?)",
+        (unit_id, float(row[0] or 0.0), float(row[2] or abs(row[0] or 0.0)),
+         int(time.time())))
+    if row[0] is not None:
+        idx.execute(
+            "UPDATE unit_values SET value=?, priority=?, manual_value=?,"
+            " updated_at=? WHERE unit_id=?",
+            (float(row[0]), float(row[2] or abs(row[0])), row[1],
+             int(time.time()), unit_id))
 
 
 def _origin_time(idx: sqlite3.Connection, m: dict) -> int:
@@ -1674,6 +1810,11 @@ def _pending_projection(idx: sqlite3.Connection) -> list[dict]:
 
     以"units 中是否存在对应 src_id"为判据（而非额外的已投影标记）——
     这样 units 被误删/被排除机制清掉后，重跑会自动补回（自愈）。
+
+    **已显式过期的条目不在待投影之列**（2026-12-13，TTL）：它就算不在 units 里
+    也不该被重新投影 —— 否则 `expire_units()` 收割完下一轮又补回来，来回拉锯。
+    ⚠️ `expires_at > 0` 不能少：SQLite 里 `0 <= now` 恒真，少写等于把**所有永久
+    记忆**判成过期、投影全空。`ensure_distill_schema` 已在上方调用，列必然存在。
     """
     ensure_distill_schema(idx)
     rows = idx.execute(
@@ -1681,6 +1822,8 @@ def _pending_projection(idx: sqlite3.Connection) -> list[dict]:
         " m.confidence, m.turn_key, m.created_at, m.content_hash"
         " FROM distilled_memories m"
         " WHERE m.status IN ('new','similar')"
+        "   AND (m.expires_at IS NULL OR m.expires_at = 0"
+        "        OR m.expires_at > CAST(strftime('%s','now') AS INTEGER))"
         "   AND NOT EXISTS (SELECT 1 FROM units u"
         "        WHERE u.src_id = ? || m.content_hash)"
         " ORDER BY m.id", (DISTILLED_SRC_PREFIX,)).fetchall()
@@ -1688,6 +1831,64 @@ def _pending_projection(idx: sqlite3.Connection) -> list[dict]:
              "topic": r[4], "content": r[5], "confidence": r[6],
              "turn_key": r[7], "created_at": r[8], "content_hash": r[9]}
             for r in rows]
+
+
+def expire_units(idx: sqlite3.Connection, *, now: int | None = None) -> dict[str, int]:
+    """把已过期记忆从召回投影（`units`）里移除，返回 `{"expired", "removed"}`。
+
+    为什么**删投影**而不是给六路召回加 `expires_at` 条件（设计见
+    `docs/memory-lifecycle.md` §15.4）：向量那一路是「先 ANN 拿 id、再回补
+    `units`」，加条件要么在 ANN 后浪费 top-k 位、要么改两处 SQL；而 `units` 本身
+    就是**可重建投影**（`sync` 能重建、`project_pages()` 全量对齐），
+    删掉即退场，一处生效。代价：向量表里的残留 id 仍会被 ANN 命中，
+    但回补不到 `units` → 丢弃（召回侧本就容错，不是错误路径）。
+
+    **不动 `distilled_memories`**：到期 ≠ 删除，行与 `status` 都保持原样，人工
+    仍能在面板/`memory-log` 看到它，只是不再被召回、不再进 wiki。
+
+    幂等且便宜（一次 SELECT，无过期条目时零写入）：三个触发点随便调 ——
+    `distill` 的 S3 前、MCP 写入后、`sync` 收尾。
+    """
+    ensure_distill_schema(idx)
+    from agentmemhub.memory_identity import (
+        drop_memory_units, ensure_memory_identity_schema)
+    from agentmemhub.rag.memstore import ensure_memstore_schema
+    ensure_memstore_schema(idx)
+    ensure_memory_identity_schema(idx)
+    ts = int(now if now is not None else time.time())
+    rows = idx.execute(
+        "SELECT m.id, m.content_hash FROM distilled_memories m"
+        " WHERE m.expires_at IS NOT NULL AND m.expires_at > 0 AND m.expires_at <= ?"
+        " AND NOT EXISTS (SELECT 1 FROM distilled_memories x"
+        "   WHERE x.content_hash=m.content_hash AND x.status IN ('new','similar')"
+        "   AND (x.expires_at IS NULL OR x.expires_at=0 OR x.expires_at > ?))",
+        (ts, ts)).fetchall()
+    if not rows:
+        return {"expired": 0, "removed": 0}
+    removed = 0
+    with idx:
+        for mid, h in rows:
+            # 价值快照先落账本，再删投影；清掉价值/反馈孤儿，并把引用这些
+            # unit 的开放冲突标成 invalidated（不再用空正文反复冒噪音）。
+            vals = idx.execute(
+                "SELECT v.value, v.priority, v.manual_value FROM unit_values v"
+                " JOIN units u ON u.id=v.unit_id WHERE u.memory_hash=?"
+                " ORDER BY (v.manual_value IS NULL), v.unit_id LIMIT 1",
+                (h,)).fetchone()
+            if vals:
+                idx.execute(
+                    "UPDATE distilled_memories SET saved_value=?,"
+                    " saved_priority=?, saved_manual_value=? WHERE id=?",
+                    (vals[0], vals[1], vals[2], int(mid)))
+            removed += drop_memory_units(idx, h, clean=True)
+    result = {"expired": len(rows), "removed": removed}
+    try:                                     # 审计旁路，失败绝不影响退场
+        from agentmemhub import logs as _logs
+        _logs.audit_memory({"event": "expire", "ts": round(time.time(), 3),
+                            "now": ts, **result})
+    except Exception:                        # noqa: BLE001
+        pass
+    return result
 
 
 def project_memories(idx: sqlite3.Connection, settings, memories: list[dict], *,

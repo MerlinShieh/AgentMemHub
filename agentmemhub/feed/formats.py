@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 from .base import FeedError
 
@@ -43,7 +45,8 @@ def _state_path() -> Path:
     override = os.environ.get("AGENTMEMHUB_FEED_FORMATS_STATE")
     if override:
         return Path(override)
-    return Path("logs") / "feed_formats.json"
+    from agentmemhub import logs
+    return Path(logs.log_dir()) / "feed_formats.json"
 
 
 def _norm(ext: str) -> str:
@@ -63,16 +66,32 @@ def supported_exts() -> list[str]:
     早先这里只 `getattr` 实例，而各转换器的 `EXTS` 是**模块级**常量
     ⇒ 收集出来恒为空、白名单退化成"什么都不许投"（写测试时立刻撞上）。
     所以每个转换器类必须显式声明 `EXTS`。
+
+    ⚠️ **`LEGACY_EXTS` 不进白名单**：它只用于"认得出来但明确拒绝"的后缀
+    （如 Word 97-2003 `.doc`）。把它收进来等于广告"允许 `.doc`"，实际转换
+    必报 unsupported —— 白名单与真实能力再次分叉。
     """
     from . import all_converters
 
     out: set[str] = set()
     for conv in all_converters():
-        for attr in ("EXTS", "LEGACY_EXTS"):
-            for e in (getattr(conv, attr, ()) or ()):
-                n = _norm(e)
-                if n:
-                    out.add(n)
+        for e in (getattr(conv, "EXTS", ()) or ()):
+            n = _norm(e)
+            if n:
+                out.add(n)
+    return sorted(out)
+
+
+def legacy_exts() -> list[str]:
+    """已知但**不支持**的老格式后缀（只用于给出"另存为"指引，不进白名单）。"""
+    from . import all_converters
+
+    out: set[str] = set()
+    for conv in all_converters():
+        for e in (getattr(conv, "LEGACY_EXTS", ()) or ()):
+            n = _norm(e)
+            if n:
+                out.add(n)
     return sorted(out)
 
 
@@ -116,8 +135,9 @@ def _overrides() -> list[str] | None:
         if not isinstance(data, dict) or "exts" not in data:
             return None
         return [_norm(e) for e in (data.get("exts") or []) if _norm(e)]
-    except Exception:                        # noqa: BLE001 —— 状态文件坏了不该让投喂瘫掉
-        return None
+    except Exception:                        # noqa: BLE001 —— 坏状态必须 fail-closed
+        # 不能回落 None（= 注册表全集）：那等于一份坏文件把安全白名单放开。
+        return []
 
 
 def allowed_exts(config=None) -> list[str]:
@@ -139,7 +159,9 @@ def source_of(config=None) -> str:
 
 def is_allowed(name_or_ref: str, *, config=None) -> bool:
     """这个路径 / URL **的后缀**是否被允许。无后缀一律放行（见模块 docstring）。"""
-    ext = _norm(Path(str(name_or_ref)).suffix)
+    raw = str(name_or_ref)
+    is_url = raw.lower().startswith(("http://", "https://"))
+    ext = _norm(Path(urlparse(raw).path if is_url else raw).suffix)
     if not ext:
         return True
     return ext in set(allowed_exts(config))
@@ -163,7 +185,7 @@ def check(name_or_ref: str, *, config=None) -> None:
 
 
 def set_overrides(exts: Iterable[str] | None) -> dict[str, Any]:
-    """设置运行时白名单（看板调用）。传 `None` 或空 = 清除覆盖。返回最新状态。"""
+    """设置运行时白名单。`None` = 清除覆盖；显式 `[]` = 禁止一切。"""
     p = _state_path()
     if exts is None:
         try:
@@ -177,8 +199,17 @@ def set_overrides(exts: Iterable[str] | None) -> dict[str, Any]:
         # 而 `None` 是清除覆盖 —— 两者语义不同，不能混。
         clean = []
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"exts": clean}, ensure_ascii=False, indent=2),
-                 encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"exts": clean}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     return state()
 
 

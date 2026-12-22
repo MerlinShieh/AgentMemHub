@@ -49,7 +49,7 @@ def client(store, monkeypatch):
                         purges.append((src, cid, turn_key)) or 3)
     monkeypatch.setattr(webapp, "_index_counts",
                         lambda src, cid, tks=None, whole=False: (10, 3))
-    c = TestClient(webapp.create_app(store.db_path))
+    c = TestClient(webapp.create_app(store.db_path), base_url="http://127.0.0.1:8086")
     c.purges = purges          # type: ignore[attr-defined]
     return c
 

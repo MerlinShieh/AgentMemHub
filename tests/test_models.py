@@ -46,3 +46,18 @@ def test_正文里提到这些词不算系统注入(text):
 def test_空文本不判系统():
     assert is_system_inject("") is False
     assert is_system_inject(None) is False
+
+
+@pytest.mark.parametrize("text", [
+    "用户先贴了一句说明\nCurrent runtime context:\n- cwd: D:/work",
+    "第一行普通文字\n\n[System: The active model for this chat has changed]",
+    "引用\n  file.policy: workspace-write",
+])
+def test_多行文本里的行首标签也算系统注入(text):
+    """`^` 原本只锚整段开头（少了 re.MULTILINE），注释声称的"行首"实际没生效。"""
+    assert is_system_inject(text) is True
+
+
+def test_加上多行模式后正文中间的提及仍不算系统注入():
+    text = "第一行是正常讨论\n我把 runtime.context 改成按请求注入，省得每个模块都自己拼一遍"
+    assert is_system_inject(text) is False

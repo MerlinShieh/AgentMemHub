@@ -39,7 +39,7 @@ def client(store):
     from fastapi.testclient import TestClient
     from agentmemhub.web.app import create_app
     app = create_app(store.db_path)
-    return TestClient(app)
+    return TestClient(app, base_url="http://127.0.0.1:8086")
 
 
 def test_stats_shape(client):
@@ -110,6 +110,30 @@ def test_events_pagination(client):
     assert r1["capped"] is True          # 还有更多页
 
 
+def test_events_turn_offset_locates_turn_page(client, store):
+    """深链「记忆 → 会话」的轮次锚：服务端按 turn_key 给出首条事件偏移（可能不在尾页）。
+
+    前端拿到 turnOffset 后才会翻到对应的那一页再去 DOM 里高亮，否则会静默停在尾页。
+    """
+    evs = renumber([
+        Event(role="user", content="第一轮", time=1750000010, src_id="q:1", turn_key="q:1"),
+        Event(role="assistant", content="答一", time=1750000011, turn_key="q:1"),
+        Event(role="user", content="第二轮", time=1750000012, src_id="q:2", turn_key="q:2"),
+        Event(role="assistant", content="答二", time=1750000013, turn_key="q:2"),
+    ])
+    store.replace_source("zcode", [{
+        "source": "zcode", "id": "sess_1", "title": "修复登录",
+        "cwd": "D:/proj/LoginApp", "created_at": 1750000010, "updated_at": 1750000013,
+        "model": "test-model", "meta": {}, "events": evs,
+    }], signature="t2")
+    base = "/api/conversations/zcode/sess_1/events"
+    assert client.get(base).json()["turnOffset"] is None          # 没传 turn
+    assert client.get(base + "?turn=nope").json()["turnOffset"] is None
+    # 第二轮首条事件在下标 2：即使请求的是别的位置也要能算出它
+    assert client.get(base + "?turn=q%3A2").json()["turnOffset"] == 2
+    assert client.get(base + "?turn=q%3A1&offset=2&limit=2").json()["turnOffset"] == 0
+
+
 def test_conversations_date_range(client):
     """精确时间段筛选（dateFrom/dateTo）。"""
     ts = 1750000001  # 样例会话 createdAt
@@ -169,6 +193,58 @@ def test_engine_search_online_or_offline(client):
             assert {"tier", "refKind", "snippet"} <= set(h)
 
 
+def test_engine_search_结果层筛选与字段透出(client, monkeypatch):
+    """2026-12-15：检索记忆支持层级/来源/性质筛选（结果层），并透出 kind/origin/wikiPath。
+
+    引擎先按召回档凑候选、面板再过滤 → 不能先截 top 再滤（会把想要的层级滤没）。
+    """
+    from agentmemhub import engine_api
+    hits = [
+        {"tier": 1, "refKind": "trace", "kind": "message", "origin": "native",
+         "source": "zcode", "conversationId": "c1", "turnKey": "t1",
+         "title": "会话", "snippet": "消息片段", "score": 0.9, "atomic": False},
+        {"tier": 2, "refKind": "trace", "kind": "memory", "origin": "native",
+         "source": "mcp", "conversationId": "", "turnKey": "",
+         "title": "记忆", "snippet": "原子记忆", "score": 0.8, "atomic": True},
+        {"tier": 1, "refKind": "trace", "kind": "page", "origin": "external",
+         "source": "wiki", "wikiPath": "a/b.md", "conversationId": "",
+         "title": "页面", "snippet": "知识页", "score": 0.7, "atomic": False},
+    ]
+    calls = []
+
+    def fake(method, path, body=None, **kw):
+        calls.append((method, path, body))
+        if path.endswith("/overview"):
+            return {"episodes": 1, "traces": 3}
+        return {"hits": hits}
+
+    monkeypatch.setattr(engine_api, "engine_request", fake)
+
+    d = client.get("/api/engine/search", params={"q": "x", "kind": "memory"}).json()
+    assert [h["kind"] for h in d["hits"]] == ["memory"]
+    assert d["matched"] == 1
+    assert d["hits"][0]["origin"] == "native" and d["hits"][0]["source"] == "mcp"
+    assert {"kind", "origin", "wikiPath"} <= set(d["hits"][0])
+
+    d = client.get("/api/engine/search", params={"q": "x", "origin": "external"}).json()
+    assert [h["kind"] for h in d["hits"]] == ["page"]
+    assert d["hits"][0]["wikiPath"] == "a/b.md"
+    assert calls[-1][2].get("origin") == "external", "单值 origin 应透传引擎缩小候选池"
+
+    d = client.get("/api/engine/search", params={"q": "x", "kind": "message,memory"}).json()
+    assert len(d["hits"]) == 2 and d["matched"] == 2
+
+    # 先过滤后截断：top=1 + kind=memory 仍能拿到 memory（不是先截 1 条 message 再滤成空）
+    d = client.get("/api/engine/search", params={"q": "x", "kind": "memory", "top": 1}).json()
+    assert [h["kind"] for h in d["hits"]] == ["memory"] and d["matched"] == 1
+
+    d = client.get("/api/engine/search", params={"q": "x", "source": "wiki"}).json()
+    assert [h["kind"] for h in d["hits"]] == ["page"]
+
+    d = client.get("/api/engine/search", params={"q": "x", "kind": "nope"}).json()
+    assert d["hits"] == [] and d["matched"] == 0
+
+
 def test_engine_traces_online_or_offline(client):
     r = client.get("/api/engine/traces", params={"limit": 5})
     assert r.status_code in (200, 503)
@@ -205,10 +281,11 @@ def test_health_reclaim_shape(client):
 
 
 def test_config_view_带体检结果(client):
-    """`/api/config` 是只读视图：条目 + 环境变量覆盖 + example 对比。
+    """`GET /api/config` 的读取契约：条目 + 环境变量覆盖 + example 对比。
 
-    体检（`drift`）是这一版新增的 —— 它只**报告**升级后没跟上的配置键，
-    绝不写文件。所以这里除了形状，还要确认调用前后配置文件没被动过。
+    体检（`drift`）只**报告**升级后没跟上的配置键，绝不写文件。所以这里除了形状，
+    还要确认调用前后配置文件没被动过。
+    （写回是另一个接口 `PUT /api/config`，契约在 `tests/test_web_config.py`。）
     """
     from agentmemhub.config import PROJECT_ROOT
     p = PROJECT_ROOT / "agentmemhub.yaml"

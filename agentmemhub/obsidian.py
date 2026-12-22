@@ -101,6 +101,8 @@ def as_vault_name(v: str) -> str:
 
 def run(*cmd: str, cli: str = "", vault: str = "", timeout: int = 120) -> str:
     """执行一条 Obsidian CLI 命令，返回 stdout。"""
+    if os.environ.get("AGENTMEMHUB_TEST_SANDBOX"):
+        raise ObsidianUnavailable("测试沙箱禁止驱动真实 Obsidian CLI")
     exe = find_cli(cli)
     args = [exe]
     if vault:

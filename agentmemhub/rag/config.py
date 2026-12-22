@@ -1,13 +1,17 @@
-"""配置单点：统一读 agentmemhub.yaml 的 rag 段（兼容旧 models.json）。
+"""配置单点：统一读 `agentmemhub.yaml` 的 `rag` 段。
 
 禁止在其他模块硬编码模型 id/维度/路径/批大小——一切经本模块的 Settings。
-优先级：agentmemhub.yaml > models.json（旧格式回退）> 内置默认。
+优先级：`agentmemhub.yaml` > 内置默认。
+
+**旧格式 `models.json` 的回退已于 2026-12-13 移除**：它让"模型注册表"存在两份
+（yaml 的 `rag.models` 与根目录的 `models.json`），而读取点也只认其中一份，
+于是出现过"下载了新模型、注册了、列表里却没有"。现在注册表只有 yaml 一处，
+`scripts/fetch_model.py` 直接写 `rag.models`。
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
-import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -254,10 +258,21 @@ class Settings:
 
     @property
     def write_order(self) -> list[str]:
-        """向量化写入顺序（先跑的先可用）；空则仅 active。"""
+        """向量化写入顺序（先跑的先可用）；空则仅 active。
+
+        **active 永远在列**（2026-10-27 审计确认过的坑）：order 配了非空列表
+        却漏掉 active 时，此前不触发"空则仅 active"的兜底 → 新记忆/新页面的
+        active 向量永不写入，而召回主通道（"vec"）读的正是 active 表——表现
+        为"写入成功却永远召不回"，且不报错。修法：缺则补到**末尾**（fast_first
+        语义下先跑的小模型先可用，active 兜底不破坏既有顺序）。
+        """
         order = [m for m in (self.write.get("order") or [])
                  if m in self.models]
-        return order or [self.active_model]
+        if not order:
+            return [self.active_model]
+        if self.active_model not in order:
+            order.append(self.active_model)
+        return order
 
     @property
     def retrieval_models(self) -> list[str]:
@@ -307,7 +322,16 @@ class Settings:
 
     @property
     def recall_profile(self) -> dict:
-        """当前调用方档位展开后的召回参数（带 level / name，便于日志与界面）。"""
+        """当前调用方档位展开后的召回参数（带 level / name，便于日志与界面）。
+
+        ⚠️ **这五项由档位统一控制，不能单独在 yaml 里配**：
+        `candidate_k` / `threshold_floor` / `max_per_conversation` /
+        `search_max_hits` / `rrf_k`。`DEFAULT_RETRIEVAL` 里保留它们只是为了给
+        `RECALL_LEVELS` 兜底与给代码一个具名默认值 —— **改动它们请改档位**。
+        2026-12-08 审计：此前它们在 yaml 里配了也不生效，因为
+        `Settings.retrieval` 是"默认值浅合并"，无法区分"用户显式配的"与
+        "默认值合进来的"，所以这里不能做覆盖。
+        """
         lv = self.recall_level
         return {"level": lv, **RECALL_LEVELS[lv]}
 
@@ -326,32 +350,45 @@ class Settings:
         return {**DEFAULT_PAGE_POLICY, **prof, **raw}
 
 
-def _load_rag_section(root: Path) -> tuple[dict, dict, dict, dict, str]:
-    """读 agentmemhub.yaml 的 rag 段。返回 (models, embed, retrieval, write, active)。"""
-    yml = root / "agentmemhub.yaml"
+def _rag_yaml_path(root: Path) -> Path:
+    """`rag` 段从哪份 yaml 读（**默认跟随 `AGENTMEMHUB_CONFIG`**）。
+
+    2026-12-13 之前这里硬编码 `PROJECT_ROOT/agentmemhub.yaml`，而顶层
+    `agentmemhub/config.py` 单例读的是 `Config._file_path`（认 `AGENTMEMHUB_CONFIG`
+    / `AGENTMEMHUB_CONFIG_DIR`）—— 设了环境变量时**两处读不同文件**，表现为
+    "面板和 CLI 用的 rag 配置不是同一份"（与 `config_doc` 那次"显示 A 写 B"同源）。
+    现在统一走 `config_doc.default_config_path()`。
+
+    显式传 `root` 的调用方（`tests/rag/` 全部）不受影响：见 `load_settings`。
+    """
+    try:
+        from agentmemhub.config_doc import default_config_path
+        p = default_config_path()
+        if p.exists():
+            return p
+    except Exception:                      # noqa: BLE001  配置单例不可用 → 退回本地推断
+        pass
+    return root / "agentmemhub.yaml"
+
+
+def _load_rag_section(yml: Path) -> tuple[dict, dict, dict, dict, str]:
+    """读 `yml` 的 rag 段。返回 (models, embed, retrieval, write, active)。"""
     if yml.exists():
         try:
             import yaml
             cfg = yaml.safe_load(yml.read_text(encoding="utf-8")) or {}
             rag = cfg.get("rag") or {}
-            if rag.get("models"):
+            # 有 active 就算"配置过"——这样只写了 active、忘了注册模型时会报
+            # "未注册"（指明缺什么），而不是笼统的"未找到模型配置"。
+            if rag and (rag.get("models") or rag.get("active")):
                 return (rag.get("models") or {},
                         {**DEFAULT_EMBED, **(rag.get("embed") or {})},
                         {**DEFAULT_RETRIEVAL, **(rag.get("retrieval") or {})},
                         {**DEFAULT_WRITE, **(rag.get("write") or {})},
                         str(rag.get("active") or ""))
         except Exception:
-            pass          # yaml 不可用/解析失败 → 回退 models.json
+            pass          # yaml 不可用/解析失败 → 交给调用方按"没有模型配置"报错
     return {}, {}, {}, {}, ""
-
-
-def _load_models_json(root: Path) -> tuple[dict, str]:
-    """旧格式回退：models.json。"""
-    f = root / "models.json"
-    if not f.exists():
-        return {}, ""
-    raw = json.loads(f.read_text(encoding="utf-8"))
-    return raw.get("models", {}), str(raw.get("active") or "")
 
 
 def _data_dir_override() -> Path | None:
@@ -370,26 +407,22 @@ def load_settings(root: Path | str | None = None) -> Settings:
 
     数据目录解析（优先级）：
     - **显式传入 root** → `root/database`（调用方指定根，测试隔离用，不受环境变量干扰）；
-    - 无参调用 → `AGENTMEM_HUB_DATA_DIR` 环境变量优先（沙箱/测试隔离），
-      否则项目内 `PROJECT_ROOT/database`。
+    - 无参调用 → hub 的 `config().data_dir`（环境变量 > 当前 yaml > 项目默认）。
 
-    注：`rag_bridge.settings()` 会以自己的 hub 配置真源再覆盖一次 source_db/
-    index_db（见 rag_bridge._derive_settings），两条路径结果一致。
+    不能再自己只读环境变量：那会漏掉 yaml `data_dir`，与面板、MCP 使用的
+    `rag_bridge.settings()` 分裂成两套库。
     """
     explicit_root = root is not None
     root = Path(root) if root else PROJECT_ROOT
-    models_raw, embed, retrieval, write, active = _load_rag_section(root)
-    if not models_raw:
-        models_raw, active = _load_models_json(root)
+    # 显式 root（测试隔离）只认 `root/agentmemhub.yaml`，绝不回落到真实配置；
+    # 未显式传时跟随 `AGENTMEMHUB_CONFIG`（见 `_rag_yaml_path`）。
+    yml = (root / "agentmemhub.yaml") if explicit_root else _rag_yaml_path(root)
+    models_raw, embed, retrieval, write, active = _load_rag_section(yml)
     if not models_raw and not active:
-        # 完全无配置（既无 yaml.rag.models 也无 models.json）→ 明确报错
-        (root / "models.json")  # noqa: B018  (仅为可读性)
-        if not (root / "models.json").exists() and not (root / "agentmemhub.yaml").exists():
-            raise FileNotFoundError(
-                f"未找到模型配置：请在 {root / 'agentmemhub.yaml'} 配置 "
-                f"rag.models，或提供旧格式 {root / 'models.json'}")
-        # 有配置但 models 为空 → 交由下方 active 校验报"未注册"
-        models_raw = {k: v for k, v in models_raw.items()}
+        # 既无 rag.models 也无 active → 明确报错（不再有 models.json 这条旧路）
+        raise FileNotFoundError(
+            f"未找到模型配置：请在 {yml} 的 rag.models 段注册模型。"
+            f"下载并自动登记可用 `uv run python scripts/fetch_model.py <HF-repo>`")
 
     models: dict[str, ModelSpec] = {}
     for mid, m in models_raw.items():
@@ -417,9 +450,15 @@ def load_settings(root: Path | str | None = None) -> Settings:
                 f"激活模型 {active!r} 缺少文件：{f}"
                 f"（量化版文件名会被自动探测）")
 
-    # 数据目录：显式 root 优先；无参调用时环境变量优先（沙箱隔离）
-    data_dir = (root / "database") if explicit_root else (
-        _data_dir_override() or (root / "database"))
+    # 数据目录：显式 root 优先；无参调用跟随 hub 的唯一配置视图。
+    if explicit_root:
+        data_dir = root / "database"
+    else:
+        try:
+            from agentmemhub import config as _hub_config
+            data_dir = Path(_hub_config.config().data_dir)
+        except Exception:                 # noqa: BLE001 —— 独立使用 rag 层时仍有环境兜底
+            data_dir = _data_dir_override() or (root / "database")
     return Settings(
         root=root,
         models=models,

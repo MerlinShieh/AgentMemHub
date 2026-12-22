@@ -3,6 +3,21 @@
 
 # 采集与适配（ingest-adapters）
 
+> ⚠️ **这是可选能力，代码里默认关闭**（`ingest.enabled: false`，2026-12 起）。
+> 本项目的定位是「记忆存储 + 召回 + wiki」：记忆主要由 MCP 的 `memory_save` 直写
+> （`distilled_memories`），"导入其他 Agent 的历史会话"只在需要时开启。
+>
+> 关闭时的行为（不是错误，所以**退出码 0**）：
+> - `ingest` / `sync` 打印一段可操作说明后直接返回，**不打开采集库**
+>   （否则等于把 700MB+ 的库白白打开一遍）；
+> - wiki 完全不受影响 —— 它只读 `distilled_memories`，所以 L1 的编译单位天然是
+>   「项目桶」（`conversation_id` = 项目编码），与既定方向一致；
+> - 面板的「统一会话」页与 `/api/bootstrap` 在空库上返回空列表，不会 500。
+>
+> 消费点只有一处：`cli._ingest_disabled()`（`run_ingest` / `run_sync` 开头）。
+> 想恢复采集：`ingest.enabled: true` —— CLI 每次是新进程，改完下条命令即生效，
+> 不需要重启任何服务。
+
 ## 1. 职责边界
 
 这一步把"各个 Agent 自己格式的数据"变成"一个统一的会话 + 事件模型"。

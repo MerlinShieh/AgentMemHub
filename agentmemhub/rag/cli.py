@@ -19,6 +19,12 @@ def _default_eval_path(root):
     return p if p.exists() else (root / "eval" / "queries.example.yaml")
 
 
+def _value_store(settings):
+    """读侧价值存储：与 rag_bridge.search 同一口径（缺了会召回归档记忆）。"""
+    from .memstore import ValueStore
+    return ValueStore(settings.index_db)
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows 坑：控制台默认 GBK，中文会话内容会变乱码；强制 stdout UTF-8
     if hasattr(sys.stdout, "reconfigure"):
@@ -41,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("stats", help="索引规模/水位统计")
 
     p = sub.add_parser("reembed", help="units 不动，按指定/激活模型重建向量表（模型切换）")
-    p.add_argument("--model", default=None, help="models.json 中的模型 id")
+    p.add_argument("--model", default=None, help="rag.models 中的模型 id")
     p.add_argument("--batch-size", type=int, default=32)
 
     p = sub.add_parser("eval", help="评测集 recall@k（vector/fts/hybrid 三档对比）")
@@ -111,13 +117,16 @@ def main(argv: list[str] | None = None) -> int:
         path = args.file or _default_eval_path(settings.root)
         cases = load_cases(path)
         emb = get_embedder(settings.active_spec, settings=settings)
+        vstore = _value_store(settings)
         lat = []
         from .config import retrieval_caller
         for c in cases:
             t0 = _t.perf_counter()
             with retrieval_caller("eval"):
                 hybrid_search(settings, c.query, embedder=emb, k=args.k,
-                              expand_turns=False, log=log)
+                              expand_turns=False, log=log,
+                              value_provider=vstore,
+                              no_decay_ids=vstore.no_decay_ids)
             lat.append((_t.perf_counter() - t0) * 1000)
         s = sorted(lat)
         print(json.dumps({
@@ -146,10 +155,13 @@ def main(argv: list[str] | None = None) -> int:
 
             judge = _SafeJudge()
         from .config import retrieval_caller
+        vstore = _value_store(settings)
         with retrieval_caller("cli"):
             hits = hybrid_search(settings, args.query, k=args.k, mode=args.mode,
                                  expand_turns=not args.no_expand,
-                                 exclude_session=exclude, judge=judge, log=log)
+                                 exclude_session=exclude, judge=judge, log=log,
+                                 value_provider=vstore,
+                                 no_decay_ids=vstore.no_decay_ids)
         if args.json:
             print(json.dumps([{
                 "unit_id": h.unit_id, "source": h.source,

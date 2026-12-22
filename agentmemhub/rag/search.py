@@ -679,6 +679,25 @@ def _fetch_units(conn: sqlite3.Connection, ids: list[int]) -> dict[int, sqlite3.
     return {r["id"]: r for r in rows}
 
 
+def _recall_anchors(index_db, unit_ids: list[int]) -> dict[int, int]:
+    """取「最后命中时刻」映射（衰减续命锚点）；读失败一律返回空。
+
+    命中统计是旁路观测（见 `recall_stats` 模块头）：检索主路径绝不能因为它
+    的读写问题而失败或变慢——所以这里吞掉所有异常，让锚点回落创建时间。
+    """
+    try:
+        from .recall_stats import last_hit_times
+        return last_hit_times(index_db, unit_ids)
+    except Exception:                      # noqa: BLE001 —— 旁路必须无害
+        return {}
+
+
+def _decay_anchor(created_ts, last_hit_ts):
+    """衰减锚点 = max(创建时间, 最后命中时间)；两个都缺失返回 None（不衰减）。"""
+    anchor = max(int(created_ts or 0), int(last_hit_ts or 0))
+    return anchor or None
+
+
 def expand_turn(conn: sqlite3.Connection, source: str, conversation_id: str,
                 turn_key: str | None) -> list[tuple[str, str]]:
     if not turn_key:
@@ -700,7 +719,7 @@ def hybrid_search(
     expand_turns: bool = True,
     mode: str = "hybrid",            # hybrid | vector | fts
     diversity: bool = True,
-    max_per_conversation: int = 2,
+    max_per_conversation: int | None = None,   # None = 用档位 / yaml
     exclude_session: tuple[str, str] | None = None,   # P1-3 (source, conv_id)
     value_provider: "ValueProvider | None" = None,    # P2-2 读侧价值 join
     no_decay_ids: "Callable[[Sequence[int]], set[int]] | None" = None,
@@ -723,6 +742,12 @@ def hybrid_search(
     if threshold_floor is None:
         threshold_floor = float(profile.get("threshold_floor",
                                             THRESHOLD_FLOOR))
+    # 这两项此前是硬编码默认值（`max_per_conversation=2` / `RRF_K=60`），
+    # yaml 里配了也不生效（2026-12-08 审计发现）。改由 `recall_profile`
+    # 统一给（三层机制：内置默认 < 档位 < yaml 显式）。
+    if max_per_conversation is None:
+        max_per_conversation = int(profile.get("max_per_conversation", 2))
+    rrf_k = int(profile.get("rrf_k", RRF_K))
     conn = open_index(settings.index_db)
     conn.row_factory = sqlite3.Row
     embedder = embedder or get_embedder(spec, settings=settings)
@@ -743,12 +768,26 @@ def hybrid_search(
             # 其余模型用 "vec:<model_id>" —— 各路独立参与 RRF，一致命中信号更强。
             for mid in settings.retrieval_models:
                 s = settings.model(mid)
-                ensure_vec_table(conn, s)
-                em = embedder if mid == spec.id else get_embedder(s, settings=settings)
-                qv = em.encode_query(query)
                 name = "vec" if mid == spec.id else f"vec:{mid}"
-                channels[name] = vector_search(conn, s.vec_table, qv,
-                                               candidate_k, exclude_ids=excl)
+                # 非 active 模型加载/编码失败只**跳过该路**（写日志），不拖垮整个
+                # 检索（2026-10-27 审计确认的坑：config 只校验 active 的模型文件
+                # 存在，`retrieval.models` 里配了文件缺失的非 active 模型时，
+                # get_embedder 在这里抛 FileNotFoundError → 整个检索 500，
+                # 而主通道本来好好的）。active 模型仍原样上抛——它的文件在配置
+                # 加载时校验过，运行期失败是真故障，静默跳过等于无结果假成功。
+                try:
+                    ensure_vec_table(conn, s)
+                    em = (embedder if mid == spec.id
+                          else get_embedder(s, settings=settings))
+                    qv = em.encode_query(query)
+                    channels[name] = vector_search(conn, s.vec_table, qv,
+                                                   candidate_k, exclude_ids=excl)
+                except Exception as e:
+                    if mid == spec.id:
+                        raise
+                    log.warning(
+                        "召回跳过模型 %s（加载/编码失败：%s）——请检查 "
+                        "rag.retrieval.models 与该模型目录", mid, e)
         if mode in ("hybrid", "fts"):
             channels["fts"] = fts_search(conn, query, candidate_k, exclude_ids=excl)
         if mode == "hybrid" and idents:
@@ -783,7 +822,7 @@ def hybrid_search(
                     pass
 
         cand = fuse_channels(channels)
-        rel = {uid: relevance_of(e) for uid, e in cand.items()}
+        rel = {uid: relevance_of(e, rrf_k=rrf_k) for uid, e in cand.items()}
 
         # 来源过滤（可选）：只保留指定来源的候选——自有记忆沉淀 vs 外部投喂
         # 是两类可信度语境不同的数据，调用方可按需只看一类。
@@ -798,8 +837,13 @@ def hybrid_search(
         if value_provider is not None and rel:
             from .ext import apply_value_boost
 
-            meta = {uid: (m["time"],) for uid, m in
-                    _fetch_units(conn, list(rel)).items()}
+            units_meta = _fetch_units(conn, list(rel))
+            # 衰减锚点 = max(创建时间, 最后命中)（生命周期设计 M1）：
+            # 「被用过」的记忆续命，老而不用的才真正走向衰减。命中库读失败
+            # 只会让锚点回落创建时间（`_recall_anchors` 内部吞掉并返回空）。
+            anchors = _recall_anchors(settings.index_db, list(units_meta))
+            meta = {uid: (_decay_anchor(m["time"], anchors.get(uid)),)
+                    for uid, m in units_meta.items()}
             values = value_provider.values(list(rel))
             rel, dropped_low = apply_value_boost(
                 rel, meta, values, include_low_value=include_low_value,
@@ -894,6 +938,13 @@ def hybrid_search(
             before = len(hits)
             hits = judge.filter(query, hits)
             log.info("judge applied in=%d out=%d", before, len(hits))
+
+        # 注意：**命中统计不在这里做**（2026-12-08 移出）。
+        # 本函数返回的 `hits` 只是**终审之前**的中间结果：上层还会做双投影
+        # 去重与 `safe_cutoff_hits` 截断。在这里记账会让"被截掉、用户从没看到"
+        # 的条目也 hit_count+1、last_hit_at 刷新，从而污染生命周期判定
+        # （`never_hit` 分层与衰减续命锚点）。真正的埋点在 `rag_bridge.search`
+        # 的 curate 之后；`eval` / `bench` 直接调本函数时也**不该**计入。
 
         log.info(
             "search q=%r mode=%s k=%d idents=%s phrases=%s vec_n=%d fts_n=%d"

@@ -31,7 +31,7 @@ def snap_env(tmp_path, monkeypatch):
     monkeypatch.setattr(snapshot, "_wiki_dirs", lambda: (l1, l2))
 
     app = create_app()
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8086")
     return client, idx, l1
 
 

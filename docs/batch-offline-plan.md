@@ -287,17 +287,21 @@ wiki:
 ## 14. 手动操作剧本（离线模式的用户旅程）
 
 ```
-1. 配置：agentmemhub config set wiki.update_mode offline
-   （或直接改 agentmemhub.yaml / override 文件）
+1. 配置：改 agentmemhub.yaml 的 `wiki.update.mode: offline`
+   （或面板「wiki 运维 → 触发器」热改；**没有** `agentmemhub config set` 这个命令）
 2. 手动触发：agentmemhub wiki --action trigger
    → 归域（实时）→ 细分批量任务已提交，返回 batch_id 与域清单
 3. 等待（闲时调度，可能数小时~一天）：agentmemhub wiki --action batch-status
    → 展示各 job 状态 / request_counts 进度 / 已等多久 / decide() 建议
-4. 回读：agentmemhub wiki --action batch-import
-   → 细分结果落场 → 编译批量任务已提交（第二次等待）
-5. 再回读：agentmemhub wiki --action batch-import
+4. 回读：agentmemhub wiki --action batch-run
+   → 收割 → 细分结果落场 → 编译批量任务已提交（第二次等待）
+5. 再回读：agentmemhub wiki --action batch-run
    → 写页 → linkfix → Obsidian 验收（未解析链接 = 0）→ 刷 manifest → 清 BatchJob
 随时可：batch-cancel（整批作废回待更新池）/ 切回 realtime（在飞任务全部取消作废）
+
+> ⚠️ `batch-submit` / `batch-import` **已合并进 `batch-run`**（见 §M4 的决策记录）；
+> 本文早期草稿里的这两个动作名不再存在。
+```
 ```
 
 ---

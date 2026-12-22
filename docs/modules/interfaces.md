@@ -14,7 +14,7 @@
 | 门 | 给谁 | 特征 |
 |---|---|---|
 | **CLI**（`python -m agentmemhub <cmd>`） | 运维脚本、CI、我自己 | 19 个子命令，参数全，可组合 |
-| **控制台**（`python -m agentmemhub.console`） | 人 | 菜单驱动，只做高频动作 |
+| **控制台**（`python -m agentmemhub` 无参数，或 `start.bat`） | 人 | 菜单驱动，只做高频动作。⚠️ `python -m agentmemhub.console` **不是**入口（该模块没有 `__main__`，执行它什么都不发生） |
 | **MCP**（`python -m agentmemhub mcp`） | 别的 Agent（Claude Code / Codex / DSH…） | 8 个工具，长驻，无人工确认 |
 | **HTTP** | 本项目的 Web 页面 | 见 panel.md，不在本文档 |
 
@@ -32,7 +32,7 @@
 
 | 分组 | 子命令 | 说明 |
 |---|---|---|
-| 采集 | `ingest` / `adapters` / `folders` | 入库；列适配器状态；按文件夹统计 |
+| 采集 | `ingest` / `adapters` / `folders` | 入库；列适配器状态；按文件夹统计（**可选能力**：`ingest.enabled` 默认 `false`，关闭时打印说明并退出 0、不动采集库） |
 | 查看 | `list` / `show` / `search` / `stats` / `export` | 会话清单 / 正文 / 全文检索 / 统计 / 导出 |
 | 同步 | `sync` | **增量**：ingest 增量 → 清洗变更会话 → 向量化写入索引（日常就跑它） |
 | 记忆 | `clean` / `score` / `rebuild` / `weight` / `distill` | 删系统注入 / 批量评分 / 补向量 / 手动加权 / 蒸馏 |
@@ -74,8 +74,10 @@
 ### 3.1 MCP 一次写入走哪条路
 
 ```
-memory_save(content)
+memory_save(content, source_session_id?)
+  → 来源会话：调用方传入 > 服务端推断（~/.dsh/sessions 下最近活跃会话）> 留空
   → distill.save_direct_memory()   # source=mcp, conversation_id=direct-YYYY-MM-DD
+                                   #   source_session_id=dsh:<会话ID> ← 独立列，只做溯源
   → content_hash 查重（同 hash 不重复写）
   → units 投影 + 向量（rag 后端写入即嵌入）
   → 标记该会话为脏 → 下次 wiki 增量才重编 L1/L2
@@ -84,6 +86,11 @@ memory_save(content)
 **分桶是关键**：`mcp` 直写记忆按**天**分会话（`direct-2026-10-22`），
 不再全部堆在 `direct` 一个会话里。否则 200 多条记忆共用一个会话，
 L1 重编就是整会话重做（详见 [distill-llm.md](distill-llm.md) §5）。
+
+⚠️ **两个会话标识不能混**：`conversation_id` 是**虚拟分桶**（只服务 wiki L1 的
+脏单位切分），`source_session_id` 才是**真实来源会话**（只做溯源）。
+**绝不能用真实会话顶掉分桶** —— 那会让直写记忆重新挤回少数几个大桶，
+回到"一条新记忆触发整批重编"的老问题（实测近 30 倍放大）。
 
 ### 3.2 四条硬不变量
 
@@ -122,7 +129,7 @@ L1 重编就是整会话重做（详见 [distill-llm.md](distill-llm.md) §5）�
 | `memory_stats` 报离线 | 引擎内置、进程内直调，**没有"启动引擎"这个动作**；报离线通常是索引库不可写或依赖缺失 → 看错误原文 |
 | `feed_add` 报格式不支持 | 返回里带当前白名单；面板设置页可改白名单（热生效） |
 | CLI 与面板结果不一致 | 两者共用同一函数与同一库，不一致通常是一边在跑长任务、读到了中间态（面板有"更新前快照"提示） |
-| `sync` 跑完会话数没变 | `sync` 是增量；要全量用 `ingest --source X` 或 `--only`，并注意 `list_sessions` 给的 `updated_at` |
+| `sync` 跑完会话数没变 | `sync` 是增量；要全量用 `ingest --source X --full`（不是 `--only`，那是 `distill` 的参数），并注意 `list_sessions` 给的 `updated_at` |
 
 ## 6. 测试在哪
 

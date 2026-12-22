@@ -1,4 +1,4 @@
-"""配置体系测试：yaml 统一配置优先、旧 models.json 回退、onnx 文件名探测、契约校验。"""
+"""配置体系测试：yaml 统一配置优先、旧 models.json 已不再被读取、onnx 文件名探测、契约校验。"""
 from __future__ import annotations
 
 import json
@@ -64,26 +64,21 @@ def test_unknown_model_raises_clear_message(project_settings):
 
 
 def test_missing_registry_file(tmp_path):
-    """无 agentmemhub.yaml 也无 models.json → 明确报错（新配置体系）。"""
+    """没有 agentmemhub.yaml（或其中无 rag.models）→ 明确报错并指出该改哪。"""
     with pytest.raises(FileNotFoundError, match="未找到模型配置"):
         load_settings(tmp_path)
 
 
 def test_active_not_registered_raises(tmp_path):
-    (tmp_path / "models.json").write_text(
-        json.dumps({"active": "ghost", "models": {}}), encoding="utf-8"
-    )
+    (tmp_path / "agentmemhub.yaml").write_text(
+        "rag:\n  active: ghost\n", encoding="utf-8")
     with pytest.raises(ValueError, match="未注册"):
         load_settings(tmp_path)
 
 
-def test_yaml_config_takes_precedence(tmp_path):
-    """agentmemhub.yaml 的 rag 段优先于 models.json（统一配置契约）。"""
+def test_yaml_config_parsed(tmp_path):
+    """yaml 的 rag 段是唯一真相源：active / embed / write / retrieval / models 全生效。"""
     _mk_model(tmp_path, "m1", 384)
-    # models.json 指向别的 active，yaml 应覆盖它
-    (tmp_path / "models.json").write_text(json.dumps(
-        {"active": "old", "models": {"old": {"path": "models/nope", "dim": 1}}}),
-        encoding="utf-8")
     (tmp_path / "agentmemhub.yaml").write_text(YAML_M1, encoding="utf-8")
     s = load_settings(tmp_path)
     assert s.active_model == "m1"
@@ -94,16 +89,19 @@ def test_yaml_config_takes_precedence(tmp_path):
     assert s.write_order == ["m1"] and s.retrieval_models == ["m1"]
 
 
-def test_models_json_fallback(tmp_path):
-    """无 yaml 时回退旧 models.json（向后兼容）。"""
+def test_models_json_is_ignored(tmp_path):
+    """旧 `models.json` 在 2026-12-13 之后**不再被读**。
+
+    留着这个文件也不能让系统工作 —— 与其静默回退（那正是「两份注册表」的老问题），
+    不如按"没有模型配置"报错，让人把注册项搬到 yaml 的 rag.models。
+    """
     _mk_model(tmp_path, "legacy", 512)
     (tmp_path / "models.json").write_text(json.dumps({
         "active": "legacy",
         "models": {"legacy": {"path": "models/legacy", "dim": 512}},
     }), encoding="utf-8")
-    s = load_settings(tmp_path)
-    assert s.active_model == "legacy"
-    assert s.embed["batch_size"] == 32          # 内置默认
+    with pytest.raises(FileNotFoundError, match="未找到模型配置"):
+        load_settings(tmp_path)
 
 
 def test_onnx_filename_autodetect(tmp_path):
@@ -138,12 +136,24 @@ def test_write_order_ignores_unregistered(tmp_path):
     assert s.write_order == ["a"]
 
 
+def test_write_order_appends_active_when_missing(tmp_path):
+    """回归（2026-10-27 审计）：order 非空但漏掉 active 时，active 必须补进
+    写入清单（补到末尾）——否则新记忆/页面的 active 向量永不写入，而召回
+    主通道（"vec"）读的正是 active 表，表现为"写入成功却永远召不回"。"""
+    _mk_model(tmp_path, "a", 384)
+    _mk_model(tmp_path, "b", 384)
+    (tmp_path / "agentmemhub.yaml").write_text(
+        "rag:\n  active: b\n  write:\n    order: [a]\n  models:\n"
+        "    a:\n      path: models/a\n      dim: 384\n"
+        "    b:\n      path: models/b\n      dim: 384\n", encoding="utf-8")
+    s = load_settings(tmp_path)
+    assert s.write_order == ["a", "b"]     # 漏配的 active 补到末尾
+
+
 def test_model_files_missing_raises(tmp_path):
-    (tmp_path / "models.json").write_text(
-        json.dumps({
-            "active": "fake-model",
-            "models": {"fake-model": {"path": "models/fake-model", "dim": 512}},
-        }), encoding="utf-8")
+    (tmp_path / "agentmemhub.yaml").write_text(
+        "rag:\n  active: fake-model\n  models:\n    fake-model:\n"
+        "      path: models/fake-model\n      dim: 512\n", encoding="utf-8")
     with pytest.raises(FileNotFoundError, match="缺少文件"):
         load_settings(tmp_path)
 
@@ -160,6 +170,32 @@ def test_env_override_switches_both_dbs(monkeypatch, tmp_path):
     assert s.index_db == sandbox / "session_rag.db"
     # 日志不跟随沙箱——既定语义是统一 <程序根>/logs（logs.py 注释）
     assert s.log_dir == PROJECT_ROOT / "logs"
+
+
+def test_rag_section_follows_agentmemhub_config(monkeypatch, tmp_path):
+    """无参调用时 `rag` 段跟随 `AGENTMEMHUB_CONFIG`，而不是硬编码项目内那份。
+
+    2026-12-13 之前 `_load_rag_section` 读的是 `PROJECT_ROOT/agentmemhub.yaml`，
+    与顶层 `config` 单例读的 `Config._file_path` **不是同一份文件**——隔离轨道
+    （`AGENTMEMHUB_CONFIG` 指向另一份 yaml）上改了 `rag` 段，检索仍用旧的，
+    且不报错。（与 `config_doc` 那次"显示 A 写 B"同源。）
+    """
+    from agentmemhub import config as hub_config
+
+    mdir = _mk_model(tmp_path, "alt", 384)
+    alt = tmp_path / "elsewhere.yaml"
+    alt.write_text(
+        "rag:\n  active: alt\n  models:\n    alt:\n"
+        f"      path: {mdir.as_posix()}\n      dim: 384\n",
+        encoding="utf-8")
+    monkeypatch.setenv("AGENTMEMHUB_CONFIG", str(alt))
+    hub_config.reset()
+    try:
+        s = load_settings()
+        assert s.active_model == "alt", "无参调用必须读到 AGENTMEMHUB_CONFIG 指的那份"
+        assert s.models["alt"].dim == 384
+    finally:
+        hub_config.reset()
 
 
 def test_explicit_root_ignores_env(monkeypatch, tmp_path):

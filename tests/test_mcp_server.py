@@ -167,7 +167,7 @@ def test_memory_search_online(engine_request, _auth):
     # 转发请求体正确（body 走关键字参数）
     args, kwargs = engine_request.call_args_list[0]
     assert args == ("POST", "/api/v1/memory/search")
-    assert kwargs["body"] == {"agent": "hermes", "query": "语言偏好"}
+    assert kwargs["body"] == {"agent": "hermes", "query": "语言偏好", "topK": 5}
 
 
 @mock.patch.object(engine_api, "auth_state", return_value={})
@@ -295,9 +295,37 @@ def test_memory_save_importance_commits(open_index, _sdm, _pend, save_trace,
     _call(h, _req("tools/call", {"name": "memory_save",
                                  "arguments": {"content": "提交测试", "importance": "high"}}))
 
-    sql = str(idx.execute.call_args[0][0])
-    assert "UPDATE unit_values" in sql, "没走到 importance 的落库分支"
+    # 用 call_args_list 而非 call_args：写入成功后还会顺带跑一次过期收割
+    # （`distill.expire_units` 的 SELECT），最后一次 execute 已经不是这句 UPDATE 了。
+    sqls = [str(c[0][0]) for c in idx.execute.call_args_list]
+    assert any("UPDATE unit_values" in s for s in sqls), "没走到 importance 的落库分支"
     assert idx.commit.called, "UPDATE 之后必须 commit，否则 close() 回滚"
+
+
+@mock.patch.object(engine_api, "auth_state", return_value={})
+@mock.patch.object(engine_api, "engine_request")
+@mock.patch("agentmemhub.rag_bridge.save_memory_trace")
+@mock.patch("agentmemhub.distill._pending_projection", return_value=[])
+@mock.patch("agentmemhub.distill.save_direct_memory", return_value="inserted")
+@mock.patch("agentmemhub.rag.ingest.open_index")
+def test_memory_save_takes_index_db_from_rag_bridge_settings(
+        open_index, _sdm, _pend, save_trace, engine_request, _auth):
+    """直写蒸馏账本的连接必须跟随 rag_bridge.settings()（→ config.data_dir）。
+
+    回归（2026-12-15 实测）：`_save` 曾直接 `load_settings().index_db` ——
+    默认永远指 database/，设了 AGENTMEMHUB_CONFIG 指向另一套 data_dir 时，
+    召回 units 写 A 库、蒸馏账本写 B 库（串库：面板列表看不到新条目）。
+    """
+    save_trace.return_value = {"imported": 1, "skipped": 0}
+    engine_request.return_value = {}
+    open_index.return_value = mock.MagicMock()
+    other = mock.MagicMock()
+    other.index_db = "D:/other-data/session_rag.db"
+    with mock.patch("agentmemhub.rag_bridge.settings", return_value=other):
+        h, _ = _handler()
+        _call(h, _req("tools/call", {"name": "memory_save",
+                                     "arguments": {"content": "数据目录归属"}}))
+    assert open_index.call_args[0][0] == other.index_db
 
 
 def test_importance_tiers_are_ordered_and_disjoint():
@@ -328,12 +356,12 @@ def test_memory_save_passes_tags(save_trace, engine_request, _auth):
     engine_request.return_value = {}
     h, _ = _handler()
     _call(h, _req("tools/call", {"name": "memory_save",
-                                 "arguments": {"content": "带标签",
+                                 "arguments": {"content": "这是一条用于验证标签透传的足够长记忆内容",
                                                "tags": ["dsh", " mcp ", "", "  "]}}))
     assert _saved_trace(save_trace)["tags"] == ["dsh", "mcp"]
 
     _call(h, _req("tools/call", {"name": "memory_save",
-                                 "arguments": {"content": "标签类型非法",
+                                 "arguments": {"content": "这是一条用于验证非序列标签被忽略的足够长记忆内容",
                                                "tags": "dsh"}}))
     assert _saved_trace(save_trace)["tags"] == []
 
@@ -481,3 +509,283 @@ def test_audit_digest_extracts_ids():
     assert _audit_digest("记忆已写入（id=mcp_abc123，value=0.6）")["trace_id"] == "mcp_abc123"
     assert _audit_digest("记忆检索「x」：3 条命中")["hits"] == 3
     assert _audit_digest("与标识无关的文本") == {}
+
+
+# ---------------------------------------------------------------------------
+# 来源会话（source_session_id）：溯源标签，三级取用
+# ---------------------------------------------------------------------------
+
+def test_source_session_id_in_schema_but_optional():
+    """新参数必须进 schema 且**非必填**——旧调用方不带它也要能写。"""
+    h, _ = _handler()
+    r = _call(h, _req("tools/list"))
+    props = next(t for t in r["result"]["tools"]
+                 if t["name"] == "memory_save")["inputSchema"]["properties"]
+    assert "source_session_id" in props
+    assert props["source_session_id"]["type"] == "string"
+    req = next(t for t in r["result"]["tools"]
+               if t["name"] == "memory_save")["inputSchema"]["required"]
+    assert req == ["content"]
+
+
+def _save_with(args: dict, *, inferred: str = "", inferred_project: str = "",
+               activity_project: str = ""):
+    """跑一次 memory_save，返回 (传给 save_direct_memory 的 kwargs)。
+
+    推断函数一律 mock：不 mock 的话测试会去读**真实**的 `~/.dsh/sessions`，
+    结果随开发机当前开没开 DSH 而变（本机就有活跃会话），测试必然不稳。
+    """
+    save_trace = mock.MagicMock(return_value={"imported": 1, "skipped": 0})
+    sdm = mock.MagicMock(return_value="inserted")
+    idx = mock.MagicMock()
+    with mock.patch.object(engine_api, "auth_state", return_value={}), \
+         mock.patch("agentmemhub.rag_bridge.save_memory_trace", save_trace), \
+         mock.patch("agentmemhub.distill.save_direct_memory", sdm), \
+         mock.patch("agentmemhub.distill._pending_projection", return_value=[]), \
+         mock.patch("agentmemhub.rag.ingest.open_index", return_value=idx), \
+         mock.patch("agentmemhub.session_origin.infer_active_session",
+                    return_value=inferred), \
+         mock.patch("agentmemhub.session_origin.infer_active_project",
+                    return_value=inferred_project), \
+         mock.patch("agentmemhub.session_origin.infer_project_from_activity",
+                    return_value=activity_project):
+        h, _ = _handler()
+        assert h is not None
+        _call(h, _req("tools/call",
+                      {"name": "memory_save", "arguments": args}))
+    assert sdm.called, "没走到蒸馏表落库分支"
+    return sdm.call_args.kwargs
+
+
+def test_source_session_id_from_param_bare_value():
+    """调用方传裸会话 ID → 自动补 `dsh:` 前缀（DSH 是当前唯一原生支持来源）。"""
+    kwargs = _save_with({"content": "带来源的结论",
+                         "source_session_id": "session-50a7d24b"})
+    assert kwargs["source_session_id"] == "dsh:session-50a7d24b"
+    assert kwargs["audit_extra"]["source_session_origin"] == "param"
+
+
+def test_source_session_id_from_param_keeps_explicit_source():
+    """已带来源前缀的值原样保留 —— 这是兼容其它 harness 的接口。"""
+    kwargs = _save_with({"content": "来自别家 harness 的结论",
+                         "source_session_id": "claude:1f2e3d"})
+    assert kwargs["source_session_id"] == "claude:1f2e3d"
+    assert kwargs["audit_extra"]["source_session_origin"] == "param"
+
+
+def test_source_session_id_inferred_when_absent():
+    """没传 → 用推断值兜底（零成本，不逼 Agent 去调 shell）。"""
+    kwargs = _save_with({"content": "没传来源的结论"},
+                        inferred="dsh:session-inferred")
+    assert kwargs["source_session_id"] == "dsh:session-inferred"
+    assert kwargs["audit_extra"]["source_session_origin"] == "inferred"
+
+
+def test_source_session_id_empty_when_unresolvable():
+    """既没传、也推断不出 → 留空，**绝不猜一个错的**。"""
+    kwargs = _save_with({"content": "无从判断来源的结论"}, inferred="")
+    assert kwargs["source_session_id"] == ""
+    assert kwargs["audit_extra"]["source_session_origin"] == "none"
+
+
+def test_source_session_id_does_not_touch_conversation_id():
+    """来源会话只做溯源，**不参与分组** —— conversation_id 由项目桶决定。
+
+    这是本次改造最容易被误改坏的地方：一旦让 source_session_id 顶掉分桶，
+    直写记忆会重新挤回少数几个大会话，wiki L1 又要整批重编（实测近 30 倍放大）。
+    """
+    kwargs = _save_with({"content": "验证分桶不受影响",
+                         "source_session_id": "session-x"},
+                        inferred="")
+    assert "conversation_id" not in kwargs, \
+        "conversation_id 必须交给 save_direct_memory 按项目/按日决定"
+
+
+# ---------------------------------------------------------------------------
+# 项目桶（source_project）：决定 conversation_id 的分组维度
+# ---------------------------------------------------------------------------
+
+def test_source_project_in_schema_but_optional():
+    """新参数进 schema 且非必填 —— 旧调用方不带它也要能写。"""
+    projects = next(t for t in _all_tools()
+                    if t["name"] == "memory_save")["inputSchema"]
+    assert "source_project" in projects["properties"]
+    assert projects["required"] == ["content"]
+
+
+def _all_tools() -> list[dict]:
+    h, _ = _handler()
+    return _call(h, _req("tools/list"))["result"]["tools"]
+
+
+def test_source_project_accepts_path_and_encodes():
+    """传工作目录路径 → 按 DSH 规则编码（与 `~/.dsh/sessions/` 目录名一致）。"""
+    kwargs = _save_with({"content": "项目桶参数测试",
+                         "source_project":
+                             r"D:\work\AgentMemHub"})
+    assert kwargs["source_project"] == \
+        "--D-work-AgentMemHub--"
+    assert kwargs["audit_extra"]["source_project_origin"] == "param"
+
+
+def test_source_project_accepts_ready_code():
+    """已是编码 → 原样透传（不重复编码）。"""
+    kwargs = _save_with({"content": "项目桶编码测试",
+                         "source_project": "--D-work--"})
+    assert kwargs["source_project"] == "--D-work--"
+
+
+def test_source_project_accepts_logical_name():
+    """逻辑名（人工声明的项目，如 dsh-dev）→ 原样，不强转路径编码。"""
+    kwargs = _save_with({"content": "逻辑项目名测试", "source_project": "dsh-dev"})
+    assert kwargs["source_project"] == "dsh-dev"
+
+
+def test_source_project_inferred_as_workspace():
+    """没传、活动推断也判不出 → 回退当前会话的工作区编码。"""
+    kwargs = _save_with({"content": "项目推断测试"},
+                        inferred_project="--D-work--",
+                        activity_project="")
+    assert kwargs["source_project"] == "--D-work--"
+    assert kwargs["audit_extra"]["source_project_origin"] == "workspace"
+
+
+def test_source_project_prefers_activity_over_workspace():
+    """活动推断（更细的子项目）优先于工作区回退 —— 这正是 C 混合模式的意义。
+
+    否则新记忆会落在工作区桶，与历史上按项目迁过去的那批分裂。
+    注意活动推断需要 `session_id`（日志按会话存），所以这里也 mock 出会话。
+    """
+    kwargs = _save_with(
+        {"content": "子项目推断测试"},
+        inferred="session-abc",
+        inferred_project="--D-work--",
+        activity_project="--D-work-AgentMemHub--")
+    assert kwargs["source_project"] == \
+        "--D-work-AgentMemHub--"
+    assert kwargs["audit_extra"]["source_project_origin"] == "activity"
+
+
+def test_source_project_explicit_beats_both_inferences():
+    """显式传入压过两种推断（Agent 知道自己在哪个项目，比任何启发式都准）。"""
+    kwargs = _save_with(
+        {"content": "显式优先测试",
+         "source_project": r"D:\work\Skills"},
+        inferred_project="--D-work--",
+        activity_project="--D-work-AgentMemHub--")
+    assert kwargs["source_project"] == "--D-work-Skills--"
+    assert kwargs["audit_extra"]["source_project_origin"] == "param"
+
+
+def test_source_project_empty_falls_back_to_daily():
+    """既没传也推断不出 → 空串，交给 save_direct_memory 回退按日分桶。"""
+    kwargs = _save_with({"content": "项目无从判断的结论"})
+    assert kwargs["source_project"] == ""
+    assert kwargs["audit_extra"]["source_project_origin"] == "none"
+def test_trace_id_只由内容决定():
+    """幂等键不能含时间戳。
+
+    2026-12-08 审计：`_trace_id` 曾拼进毫秒时间戳，于是每次调用都是新 id，
+    `save_memory_trace` 按 `legacy_id` 的去重永远不命中 —— 同一内容写两次会在
+    units 里插两行（`src_id` 相同、`legacy_id` 不同），而归档按 `src_id`
+    只能锁到其中一行，另一行仍被召回。
+    """
+    from agentmemhub.mcp_server import _trace_id
+    assert _trace_id("内容") == _trace_id("内容")
+    assert _trace_id("内容") != _trace_id("内容乙")
+
+
+# ---------------------------------------------------------------------------
+# memory_save 的参数扩展：topic（主题标签）与 supersedes（声明式取代）
+# ---------------------------------------------------------------------------
+
+def test_topic与supersedes在schema内且非必填():
+    """扩展参数必须进 schema 暴露给 Agent，但不能进 required（旧调用方不能被打断）。"""
+    h, _ = _handler()
+    r = _call(h, _req("tools/list"))
+    save = next(t for t in r["result"]["tools"] if t["name"] == "memory_save")
+    props = save["inputSchema"]["properties"]
+    assert props["topic"]["type"] == "string"
+    assert props["supersedes"]["type"] == "integer"
+    assert save["inputSchema"]["required"] == ["content"]
+
+
+def test_topic_透传到蒸馏表落库():
+    kwargs = _save_with({"content": "带主题的结论", "topic": "  嵌入模型  "})
+    assert kwargs["topic"] == "嵌入模型", "首尾空白要清掉（面板按它分组）"
+
+
+def test_topic_超长按32字截断():
+    """宽进：LLM 那条路限 12 字，但 Agent 直写常带项目名前缀，硬卡会把话截半。"""
+    kwargs = _save_with({"content": "长主题", "topic": "主" * 40})
+    assert kwargs["topic"] == "主" * 32
+
+
+def test_topic_不传就是None():
+    kwargs = _save_with({"content": "没主题的结论"})
+    assert kwargs["topic"] is None
+
+
+class _NoUnitIdx:
+    """假索引库：`execute` 一律返回"没有这行"（模拟记得没投影 / id 查不到）。"""
+
+    def execute(self, *a, **kw):
+        return mock.MagicMock(fetchone=lambda: None)
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _call_save(args: dict, idx=None):
+    """跑一次 memory_save 并返回**原始**结果（用于断言参数校验/取代旁路）。"""
+    with mock.patch.object(engine_api, "auth_state", return_value={}), \
+         mock.patch("agentmemhub.rag_bridge.save_memory_trace",
+                    return_value={"imported": 1, "skipped": 0}), \
+         mock.patch("agentmemhub.distill.save_direct_memory",
+                    return_value="inserted"), \
+         mock.patch("agentmemhub.distill._pending_projection", return_value=[]), \
+         mock.patch("agentmemhub.rag.ingest.open_index",
+                    return_value=idx or mock.MagicMock()), \
+         mock.patch("agentmemhub.session_origin.infer_active_session",
+                    return_value=""), \
+         mock.patch("agentmemhub.session_origin.infer_active_project",
+                    return_value=""), \
+         mock.patch("agentmemhub.session_origin.infer_project_from_activity",
+                    return_value=""):
+        h, _ = _handler()
+        return _call(h, _req("tools/call", {"name": "memory_save",
+                                            "arguments": args}))
+
+
+def test_supersedes_非数字报参数错误():
+    """id 传错要**响亮失败**：静默忽略会让 Agent 以为归档成功。"""
+    r = _call_save({"content": "取代测试", "supersedes": "abc"})
+    assert r["result"]["isError"] is True
+    assert "supersedes" in r["result"]["content"][0]["text"]
+
+
+def test_supersedes_非正数报参数错误():
+    r = _call_save({"content": "取代测试", "supersedes": -3})
+    assert r["result"]["isError"] is True
+
+
+def test_supersedes_为0或空视为没传():
+    """0 是"没有"的自然写法（JSON 里 null 与 0 常混用），不该报错。"""
+    for raw in (0, "", None):
+        r = _call_save({"content": f"取代测试{raw}", "supersedes": raw})
+        assert r["result"].get("isError") is not True, raw
+
+
+def test_取代失败不影响写入结果():
+    """取代是**附加动作**：它没做成，绝不能让 Agent 以为整条记忆没写进去
+    （那样它会重写一遍，反而制造重复）。"""
+    r = _call_save({"content": "取代一个查不到的 id", "supersedes": 999999},
+                   idx=_NoUnitIdx())
+    res = r["result"]
+    assert res.get("isError") is not True
+    text = res["content"][0]["text"]
+    assert "记忆已写入" in text
+    assert "取代未生效" in text

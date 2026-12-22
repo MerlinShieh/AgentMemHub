@@ -60,7 +60,7 @@ def client(tmp_path, feed_cfg):
     from agentmemhub.web.app import create_app
     from agentmemhub.web import tasks
     tasks.reset()
-    yield TestClient(create_app(tmp_path / "admin.db"))
+    yield TestClient(create_app(tmp_path / "admin.db"), base_url="http://127.0.0.1:8086")
     tasks.reset()
 
 

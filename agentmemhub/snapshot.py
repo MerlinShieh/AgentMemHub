@@ -26,6 +26,7 @@ wiki 产物与蒸馏表都是 **LLM 产物**：重编要花钱花时间，且 LL
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import time
@@ -66,8 +67,8 @@ def _wiki_dirs() -> tuple[Path | None, Path | None]:
 
 
 def _index_db() -> Path:
-    from agentmemhub.rag.config import load_settings
-    return Path(load_settings().index_db)
+    from agentmemhub.paths import index_db
+    return index_db()
 
 
 def create(reason: str = "手动", *,
@@ -176,39 +177,17 @@ def _safe_sid(sid: str) -> str:
     return s
 
 
-def _assert_db_idle(live_db: Path) -> None:
-    """索引库有别的进程在用就拒绝回滚。
-
-    直接覆盖 + 删 `-wal` / `-shm` 的后果不是"回滚失败"，而是**索引分叉**：
-    对方手里还是旧连接，会按自己的页缓存继续 checkpoint，把刚恢复的库又写成
-    一份混合状态，全程没有任何报错 —— 事后看数据只是"对不上"，查不出原因。
-
-    判据是 `-shm` 与非空 `-wal` 的存在，它们是"有连接正打开着这个库"的直接痕迹。
-    崩溃残留也会留下它们，所以给 `force` 出口，而不是发现问题也放行。
-    """
-    if not live_db.exists():
-        return
-    holders: list[str] = []
-    for suffix, hint in (("-shm", "共享内存"), ("-wal", "未合并 WAL")):
-        p = Path(str(live_db) + suffix)
-        try:
-            if p.exists() and p.stat().st_size > 0:
-                holders.append(f"{p.name}（{hint}，{p.stat().st_size} 字节）")
-        except OSError:
-            continue
-    if holders:
-        raise RuntimeError(
-            "索引库正在被使用，拒绝回滚：" + "、".join(holders)
-            + "\n  请先停掉面板 / MCP / 引擎的其它进程，或加 --force 强制覆盖"
-              "（崩溃残留同样会留下这两个文件）。")
-
-
-def restore(sid: str, *, wiki_only: bool = False, db_only: bool = False,
-            force: bool = False) -> dict[str, Any]:
+def _restore_unlocked(sid: str, *, wiki_only: bool = False, db_only: bool = False,
+                      ) -> dict[str, Any]:
     """回滚到指定快照。**先给当前状态做一份快照**（防误恢复不可逆），再覆盖。
 
-    `force` 只用于跳过「索引库被占用」这道检查（CLI 的 `--force`）。
+    索引库恢复使用 SQLite 在线 backup API，由 SQLite 自己协调锁与 WAL；
+    不再删除主文件后用 `copy2` 覆盖正在被别的连接使用的库，也不再存在
+    可绕过安全边界的 `force`。存在 `-wal/-shm` 本身不是拒绝条件，SQLite
+    会在真正冲突时返回 BUSY；这是有意的语义变化。
     """
+    if wiki_only and db_only:
+        raise ValueError("wiki_only 与 db_only 互斥；二者都 False 才表示全部回滚")
     sid = _safe_sid(sid)
     root = backups_dir().resolve()
     src = (root / sid).resolve()
@@ -218,32 +197,182 @@ def restore(sid: str, *, wiki_only: bool = False, db_only: bool = False,
         raise ValueError(f"快照 id 越界：{sid}") from None
     if not (src / "meta.json").exists():
         raise ValueError(f"快照不存在：{sid}")
-    # 占用检查必须在 create() **之前**：create 自己会打开索引库读一份，
-    # 它留下的 -wal / -shm 会让随后的检查误判成"别人在用"。
-    if not force and not wiki_only:
-        _assert_db_idle(_index_db())
+    bak_db = src / "session_rag.db"
+    wiki_parts = [(key, src / key) for key in ("wiki_l1", "wiki_l2")]
+    has_wiki = any(p.is_dir() for _, p in wiki_parts)
+    wiki_dirs = dict(zip(("wiki_l1", "wiki_l2"), _wiki_dirs()))
+    # 在创建保护快照和做任何覆盖之前，先把“到底能不能恢复”查清楚。旧实现
+    # 把缺失部件静默跳过，最后拿 restored=[] 当成功返回。
+    if not wiki_only and not db_only:
+        if not bak_db.is_file():
+            raise ValueError("快照缺少索引库部件（session_rag.db），无法整库回滚")
+        if not has_wiki:
+            raise ValueError("快照缺少 wiki 产物部件，无法整库回滚")
+    elif db_only and not bak_db.is_file():
+        raise ValueError("快照缺少索引库部件（session_rag.db）")
+    elif wiki_only and not has_wiki:
+        raise ValueError("快照缺少 wiki 产物部件")
+    if not db_only:
+        missing_targets = [key for key, bak in wiki_parts
+                           if bak.is_dir() and wiki_dirs.get(key) is None]
+        if missing_targets:
+            raise ValueError(
+                "当前未配置快照中 wiki 部件的输出目录：%s；请先配置 wiki.%s"
+                % ("、".join(missing_targets),
+                   " / wiki.".join("out_l1" if k == "wiki_l1" else "out_l2"
+                                   for k in missing_targets)))
+    if bak_db.is_file():
+        _validate_db_backup(bak_db)
     # 保护快照必须**排除正在恢复的这一份**：按名字删最旧时它可能正好被删掉，
     # 之后每个 part 都找不到、静默跳过，调用方却看到成功。
     guard = create(reason=f"restore {sid} 前的当前状态保护快照", protect=(sid,))
 
     restored: list[str] = []
-    # ① 索引库
+
+    # ① 索引库：先在线恢复到现有库（不是替换文件）。另一个连接持有 WAL 时
+    # SQLite 会串行化或返回 BUSY；无论哪种结果都不会产生“混合页”。
+    db_restored = False
+    live_db = _index_db()
+    live_existed_before = live_db.exists()
     if not wiki_only:
-        bak_db = next((src / n for n in ("session_rag.db",) if (src / n).exists()), None)
-        live_db = _index_db()
-        if bak_db and live_db.exists():
-            live_db.with_suffix(".db.wal-bak").unlink(missing_ok=True)
-            Path(str(live_db) + "-wal").unlink(missing_ok=True)
-            Path(str(live_db) + "-shm").unlink(missing_ok=True)
-            shutil.copy2(bak_db, live_db)
-            restored.append(live_db.name)
-    # ② wiki 产物目录
+        try:
+            _restore_db_online(src_db=bak_db, live_db=live_db)
+        except sqlite3.Error as e:
+            raise RuntimeError(
+                "索引库恢复失败（可能正被占用；未强制覆盖，可稍后重试）：%s" % e
+            ) from e
+        restored.append(live_db.name)
+        db_restored = True
+
+    # ② wiki 产物：先完整复制到同盘暂存目录，再逐个换名。任何一步失败都不
+    # 留下“删了旧目录、新目录只拷一半”的状态。
     if not db_only:
-        for key, d in (("wiki_l1", _wiki_dirs()[0]), ("wiki_l2", _wiki_dirs()[1])):
-            bak = src / key
-            if bak.exists() and d:
-                if d.exists():
-                    shutil.rmtree(d)
-                shutil.copytree(bak, d)
-                restored.append(key)
+        pairs = [(bak, wiki_dirs.get(key)) for key, bak in wiki_parts
+                 if bak.is_dir() and wiki_dirs.get(key) is not None]
+        try:
+            _swap_wiki_dirs(pairs)
+        except Exception as e:                  # noqa: BLE001
+            if db_restored:
+                # wiki 换名失败时把刚恢复的 DB 用保护快照回写，避免“库已回滚、
+                # 产物没回滚”的半状态。保护快照本身不参与 _prune(protect)。
+                guard_db = backups_dir() / guard["id"] / "session_rag.db"
+                if not live_existed_before:
+                    # 恢复前 live 本就不存在：保护快照里也没有 DB 可回写。
+                    # 自动回退到“原本不存在”，而不是留下快照库的半成品。
+                    for p in (live_db, Path(str(live_db) + "-wal"),
+                              Path(str(live_db) + "-shm")):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError as e2:
+                            e = RuntimeError("%s；删除新建 DB 失败：%s" % (e, e2))
+                            break
+                elif guard_db.is_file():
+                    try:
+                        _restore_db_online(src_db=guard_db, live_db=_index_db())
+                    except Exception as e2:     # noqa: BLE001
+                        e = RuntimeError("%s；DB 自动回退也失败，请用保护快照 %s：%s"
+                                         % (e, guard["id"], e2))
+                        raise RuntimeError("wiki 产物恢复失败：%s" % e) from e
+            raise RuntimeError("wiki 产物恢复失败（旧目录已尽量回滚）：%s" % e) from e
+        restored.extend(key for key, _ in wiki_parts
+                        if (src / key).is_dir() and wiki_dirs.get(key) is not None)
+
+    if not restored:
+        raise ValueError("没有恢复任何部件，拒绝把空结果当作成功")
     return {"restored": restored, "snapshot": sid, "guard_snapshot": guard["id"]}
+
+
+def _validate_db_backup(path: Path) -> None:
+    """确认备份确实是一个完整可读的 SQLite 库，再进入任何写操作。"""
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        raise ValueError(f"索引库备份无法打开：{e}") from e
+    if [str(r[0]).lower() for r in rows] != ["ok"]:
+        raise ValueError("索引库备份自检失败：" + "；".join(str(r[0]) for r in rows[:3]))
+
+
+def _restore_db_online(*, src_db: Path, live_db: Path) -> None:
+    """用在线 backup API 把快照写进现有库。
+
+    不能 unlink `-wal/-shm` 后 copy2：别的进程仍握有旧页缓存，它下一次
+    checkpoint 会把恢复结果覆盖成混合状态。backup API 走正常 SQLite 锁与
+    WAL 协议，失败会回滚自己的写入事务。
+    """
+    live_db.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(f"file:{src_db.as_posix()}?mode=ro", uri=True)
+    try:
+        dst = sqlite3.connect(str(live_db), timeout=15.0)
+        try:
+            dst.execute("PRAGMA busy_timeout=15000")
+            # 目标为空时也走同一路径：backup API 会建出完整文件。
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def _swap_wiki_dirs(pairs: list[tuple[Path, Path]]) -> None:
+    """先全部暂存，再换名；换名中途失败时把已换的恢复回去。"""
+    staged: list[tuple[Path, Path, Path, bool]] = []
+    try:
+        for i, (bak, dest) in enumerate(pairs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tag = "%s-%d-%d" % (os.getpid(), time.time_ns(), i)
+            stage = dest.parent / (".restore-new-%s" % tag)
+            old = dest.parent / (".restore-old-%s" % tag)
+            # 先登记再拷：copytree 可能在建出目录后中途失败，此时 finally
+            # 也必须知道这个 stage 需要清理（旧实现 append 在成功之后会漏）。
+            staged.append((stage, dest, old, dest.exists()))
+            shutil.copytree(bak, stage)
+        done: list[tuple[Path, Path, bool]] = []
+        try:
+            for stage, dest, old, existed in staged:
+                if existed:
+                    # 旧目录换到旁边的备份名，不用 rmtree：新目录换名失败时还
+                    # 能完整换回来。名字里带 pid+ns，避免并发恢复互相撞。
+                    os.replace(dest, old)
+                try:
+                    os.replace(stage, dest)
+                except Exception:
+                    if existed and old.exists():
+                        os.replace(old, dest)
+                    raise
+                done.append((dest, old, existed))
+        except Exception:
+            for dest, old, existed in reversed(done):
+                try:
+                    shutil.rmtree(dest, ignore_errors=True)
+                    if existed and old.exists():
+                        os.replace(old, dest)
+                except OSError:
+                    pass
+            raise
+        for _, old, existed in done:
+            if existed:
+                shutil.rmtree(old, ignore_errors=True)
+    finally:
+        for stage, _, _, _ in staged:
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+
+
+def restore(sid: str, *, wiki_only: bool = False, db_only: bool = False,
+            ) -> dict[str, Any]:
+    """回滚入口：wiki 目录与 wiki.update 共用跨进程写锁。"""
+    if wiki_only and db_only:
+        raise ValueError("wiki_only 与 db_only 互斥；二者都 False 才表示全部回滚")
+    if db_only:
+        return _restore_unlocked(sid, wiki_only=False, db_only=True)
+    from agentmemhub.run_lock import exclusive, wiki_key
+    d1, d2 = _wiki_dirs()
+    with exclusive(wiki_key(d1 or "", d2 or "")) as got:
+        if not got:
+            raise RuntimeError("已有 wiki 更新/回滚正在写产物，拒绝并发覆盖；请稍后重试")
+        return _restore_unlocked(sid, wiki_only=wiki_only, db_only=False)

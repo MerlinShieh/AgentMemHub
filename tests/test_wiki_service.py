@@ -537,6 +537,97 @@ def test_update_新增记忆触发L1重编与脏域重编(tmp_path, monkeypatch)
     assert a2["needs_recompile"] is False
 
 
+def test_update_linkfix异常不阻断落盘基线并留痕(tmp_path, monkeypatch):
+    """在线 linkfix 抛异常时，页面已写盘也必须走到刷基线（与离线同口径）。
+
+    否则：产物是新的、manifest 还是旧的 → 下轮 align 判脏 → 整批 L2 再花一次钱。
+    同时要在返回的 linkfix.error / hints 与 wiki.log 里让人看见。
+    """
+    import json as _json
+
+    from agentmemhub import logs
+
+    db, l1, l2 = _mk_wiki(tmp_path)
+    conn = _sqlite3.connect(db)
+    conn.execute("INSERT INTO distilled_memories VALUES (4,'a','s1','concept','high','t','new','新增内容','h4',2000)")
+    conn.commit(); conn.close()
+
+    wiki._ensure_scripts_on_path()
+    import wiki_aggregate as _wa
+    import wiki_compile as _wc
+    import wiki_linkfix as _wl
+    monkeypatch.setattr(_wc, "_make_client", lambda thinking="": None)
+    monkeypatch.setattr(_wc, "compile_session",
+                        lambda client, memories, log=print: {
+                            "session_summary": "新概要",
+                            "pages": [{"title": "页A", "type": "concept",
+                                       "summary": "新摘A",
+                                       "sources": [1, 2, 3],
+                                       "body": "更新后正文", "related": []}]})
+    monkeypatch.setattr(_wa, "make_client", lambda thinking="": _FakeClient())
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(_wl, "run_fix", _boom)
+
+    r = wiki.update(l1_dir=l1, l2_dir=l2, db=str(db))
+    assert r["updated"] is True
+    assert r["linkfix"]["error"] == "RuntimeError: boom"
+    assert any("linkfix 执行异常" in h for h in r["hints"]), \
+        "必须用 hints 让人看见链接可能残破"
+    assert wiki.align(l2, "l2", db=str(db))["needs_recompile"] is False, \
+        "基线要照常刷新，否则下轮白白整批重编"
+
+    p = logs.log_dir() / "wiki.log"
+    rows = [_json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()
+            if x.strip()]
+    last = [x for x in rows if x.get("event") == "linkfix_error"][-1]
+    assert last["level"] == "error" and last.get("mode") == "online"
+    assert "boom" in last.get("error", "")
+
+
+def test_独立聚合_写盘失败的域不进manifest基线(tmp_path, monkeypatch):
+    """独立运行 wiki_aggregate 时，换入失败的域其输入同样不能被记成已编译。
+
+    与 wiki.update 的 `_l2_skip_ids` 同一判据：没写出来的输入留在 manifest 里
+    → 下轮 align 报「库未变化」→ 这批脏数据永久重试不到。
+    """
+    from types import SimpleNamespace
+
+    db, l1, l2 = _mk_wiki(tmp_path)
+    wiki._ensure_scripts_on_path()
+    import wiki_aggregate as _wa
+
+    monkeypatch.setattr(_wa, "make_client", lambda thinking="": None)
+    pages = _wa.load_pages(l1, {})
+    by_file = {p["file"]: p for p in pages}
+    preset = [("域A", "01-域A", [by_file["a__s1.md"]]),
+              ("域B", "02-域B", [by_file["b__s2.md"]])]
+    args = SimpleNamespace(
+        src=str(l1), out=str(l2), db=str(db), stage="all", workers=2, batch=120,
+        min_pages=0, recompile_single=False, thinking="", limit=0, domain="",
+        dmin=20, dmax=60, retry_failed=False, partial=True, resume=True,
+        no_resume=False, preset_domains=preset)
+
+    real_swap = _wa._swap_domain_dir
+
+    def flaky(out, ddir, files):
+        if ddir.name == "02-域B":
+            raise PermissionError("locked")
+        return real_swap(out, ddir, files)
+
+    monkeypatch.setattr(_wa, "_swap_domain_dir", flaky)
+
+    status = _wa.run(args)
+
+    assert status["written_domains"] == ["域A"]
+    assert status["skipped_domains"] == ["域B"], "换入失败必须如实回报"
+    mf = _wm.load_manifest(_wm.manifest_path(l2, "l2"))
+    assert set(mf["inputs"]) == {"1", "2"}, "域A 的输入进了基线，域B（m3）不能进"
+    assert all(3 not in ids for ids in mf["sessions"].values())
+
+
 def _offline_job(**kw):
     from agentmemhub.llm_batch import BatchJob
     base = dict(batch_id="batch-x", stage="l2plan", submitted_at=1000.0)
@@ -854,6 +945,18 @@ def test_update_L1失败时不把失败会话写进新基线(tmp_path, monkeypat
     assert (l1 / "a__s1.md").exists()
 
 
+def test_update_full失败会话也不能写进新基线(tmp_path, monkeypatch):
+    """R2：full=True 的 scope 是“全部会话减失败”，不是无条件全部。"""
+    db, l1, l2 = _mk_wiki(tmp_path)
+    _add_memory(db, 4, "a", "s1", "全量更新里的新增内容")
+    _fail_session(monkeypatch)
+    r = wiki.update(l1_dir=l1, l2_dir=l2, db=str(db), full=True)
+    assert r["l1"]["failed"] >= 1
+    a = wiki.align(l1, "l1", db=str(db))
+    assert a["needs_recompile"] is True
+    assert a["stages"]["l1"]["added_total"] >= 1
+
+
 def test_update_L1全失败时跳过L2避免无效重写(tmp_path, monkeypatch):
     """L1 一条都没编出来时，L2 只会拿**磁盘上的旧 L1** 重跑一遍同样的域 ——
     实测白烧 1290 秒 / 42 万 prompt token。全失败就跳过，等重试。"""
@@ -1142,4 +1245,3 @@ def test_链接验收未验成不算失败_日志不判error(tmp_path, monkeypat
     last = [x for x in rows if x.get("event") == "link_check"][-1]
     assert last["level"] != "error", "没验成不该判 error（假告警比漏报更伤）"
     assert last.get("note"), "要说明『未验成』，别留空让人猜"
-

@@ -1,31 +1,38 @@
 # AgentMemHub
 
-统一提取你电脑上所有 AI Agent Harness 的对话历史 → 归一为**全量事件流**（含工具链、思维链、Shell 执行、代码补丁）→ 本地 SQLite 存储可搜索 → **记忆蒸馏**（LLM 离线提炼为结构化记忆）→ **内置记忆引擎 `agentmemhub.rag`**（向量化 + 混合召回 + 价值评分，进程内直调、无独立服务）→ 面板**四标签页**浏览（统一会话 / 记忆报表 / **wiki知识库**：L2 蒸馏产物 + 外部投喂页面 / **设置**：只读配置视图）。
+统一提取你电脑上所有 AI Agent Harness 的对话历史 → 归一为**全量事件流**（含工具链、思维链、Shell 执行、代码补丁）→ 本地 SQLite 存储可搜索 → **记忆蒸馏**（LLM 离线提炼为结构化记忆）→ **内置记忆引擎 `agentmemhub.rag`**（向量化 + 混合召回 + 价值评分，进程内直调、无独立服务）→ 面板**左侧层级侧栏**浏览（数据：统一会话 · 记忆报表；知识库：浏览 · 运维 · 投喂；系统：设置——可编辑配置视图）。
 
 **让任何 Agent 的会话经验，变成可检索、可迁移、可复用的统一记忆资产。**
 
 ## 界面一览
 
-> 下列截图用**虚构演示数据**生成（`scripts/make_demo_data.py` 造的「星轨笔记」示例库：
+> 下列截图用**虚构演示数据**生成（[`scripts/make_demo_data.py`](scripts/make_demo_data.py) 造的「星轨笔记」示例库：
 > 6 个会话 / 21 条记忆 / 11 篇知识库页 / 2 份投喂素材），**不含任何真实会话与配置**。
-> 想自己看：跑该脚本后用 `AGENTMEMHUB_CONFIG=demo/config.yaml` 起一个独立端口。
+> 想自己看：跑该脚本后，用 `AGENTMEMHUB_CONFIG=demo/config.yaml` +
+> `AGENTMEMHUB_LOG_DIR=demo/data/logs` 起一个独立端口（8090）。
 
-**① 会话** —— 默认视图：来源徽章、模型、事件数、任务完成度
+**① 统一会话 · 会话列表** —— 左侧层级侧栏；Agent 徽章、事件数、更新时间与每行记忆/详情入口
 
 ![会话视图](docs/images/panel-conversations.png)
 
-**② 记忆报表** —— 蒸馏终稿 + 溯源 + ⭐ 手动加权 + 👍👎 反馈
+**② 记忆报表 · 记忆列表** —— 蒸馏终稿 ∪ MCP / 手动写入；筛选、排序、溯源、⭐ 加权、👍👎 反馈；侧栏另有检索、写入、健康、生命周期四个子页
 
 ![记忆报表](docs/images/panel-memories.png)
 
-**③ wiki 知识库** —— L2 蒸馏产物与外部投喂页面按域分组；正文里的 `[m3236]` 可点开溯源
+**③ 知识库 · 浏览** —— L2 蒸馏产物与外部投喂页面按域分组；侧栏另有运维 / 投喂
 
 ![知识库](docs/images/panel-wiki.png)
 
-**④ 设置** —— `agentmemhub.yaml` 的只读视图，保留每个键的原注释，标出被环境变量覆盖的项
+**④ 设置** —— 统一配置可直接编辑：行内改值写回原文件，保留原注释、做配置体检并标出环境变量覆盖；敏感值在服务端打码
 
 ![设置](docs/images/panel-settings.png)
 
+> **v4.0.0（2026-12-22）**：4.0 稳定版 —— 采集链路可选、默认关闭
+> （`ingest.enabled=false`，MCP 直写与 wiki 编译不受影响）；设置页配置可内联编辑；
+> 记忆支持 `topic`、`source_project`、`ttl_days` 与 `supersedes`；面板改为左侧层级侧栏
+> 与记忆五子页；同时完成身份列、归档/恢复、快照回滚、单飞行锁与投喂白名单等可靠性加固。
+> 功能清单见下文 Roadmap 的 v4.0.0 小节，已知问题与待办见下文「4.0 已知问题与待办」。
+>
 > **v2.8（2026-10-24）**：MemOS 上游依赖**彻底移除** —— vendored `memOS/` 目录、
 > `agentmemhub.memos` 模块、`/api/v1/import` 端点、`memos` 子命令、`memory_backend`
 > 与 `memos.*` 配置键全部删除，**不再有回退开关**。
@@ -81,12 +88,19 @@ uv run python scripts/fetch_model.py Xenova/bge-base-zh-v1.5
 
 | 模型 | 输入 / 输出（USD/百万 token） | 说明 |
 |---|---|---|
-| **`xiaomi/mimo-v2.6-flash`** ⭐ **推荐** | **0.14 / 0.28** | 2026-09-22 上游新上架，**价格与 V2.5 持平**，按"同价优先新模型"切换；**质量指标待重测**（上一版 V2.5 实测 12/12 稳定、思维链仅占输出 24~37%，可作预期参考）。配 `repair_model` 补 JSON 遵从性 |
+| **`deepseek/deepseek-v4.1-flash`** ⭐ **当前采用** | 0.15 / 0.60（低谷） | **247 tok/s**（全表最快）；注意**峰谷计价**（国内工作时段翻倍）。2026-11-08 起作为主力：wiki 大批量编译场景实测**单次 8~52 秒**，而 mimo 单次 50~126 秒会撞 Cloudflare 网关的 100 秒上限 → 大面积 HTTP 524、细分降级（页面碎片化）。代价是输出单价高（¥8/M 高峰），一轮 9 域 334 页实测 ≈ **¥18.9** |
+| `xiaomi/mimo-v2.6-flash` | 0.14 / 0.28 | 价格最低、输出详实（思维链占 24~37%），**适合蒸馏等单条短任务**；⚠️ **不适合 wiki 大批量编译**——单请求 50~126 秒贴 Cloudflare 超时线，实测细分大面积 524（详见下条"为什么换模型"）。出问题时可用 `repair_model` 补 JSON 遵从性 |
 | `xiaomi/mimo-v2.5` | 0.14 / 0.28 | 同价**回退位**（已实测：真实成本≈deepseek 的一半）；新模型出问题时换回 |
 | **`meituan/LongCat-2.0:free`** ⭐ **次选** | **免费**（100 请求/天） | 适合**放后台大批量、多次重跑**——同一批目标跑多轮取更优结果，零成本提质量 |
-| `deepseek/deepseek-v4.1-flash` | 0.15 / 0.60（低谷） | **247 tok/s**（全表最快）；注意**峰谷计价**（国内工作时段翻倍） |
 | `z-ai/glm-5.3-flash` | 0.15 / 0.50 | 官网 Intelligence **41.9**（全表最高），付费档质量优先 |
 | `zai-org/GLM-5.2-Fast` | 3.00 / 10.25 | ⚠️ **"Fast"是高吞吐定位不是便宜**——比同厂 glm-5.3-flash 贵 20 倍，极易误选 |
+
+> **为什么 2026-11-08 换掉 mimo**（实测记录）：`api.commandcode.ai` 走 Cloudflare，
+> 源站 100 秒未响应即返回 **524**。mimo 在 wiki 的"域内细分/页面编译"这类大请求上
+> 单次耗时 50~126 秒，正好贴着这条线 —— 结果是细分批次大面积失败、降级成
+> "该批成员各自成页"，页面数从 334 涨到 526（聚合度被破坏）。同样的请求换
+> deepseek 后 **0 次 524**。判断标准很简单：**长任务（wiki 编译）看单请求耗时是否
+> 逼近网关超时线，而不是看单价**。蒸馏按条调用、单次短，仍可继续用 mimo。
 
 免费档还有 `inclusionai/ling-3.0-flash-sante:free`（100 请求/天）与
 `poolside/laguna-s-2.1-free`（**唯一无日限**）。**完整对标（含计费模式与三个坑）
@@ -190,7 +204,7 @@ AgentMemHub/
 │   ├── sync_llm_from_dsh.py      #   从 DSH 配置同步 LLM 接入参数（密钥只写本地 yaml）
 │   └── e2e/                      #   浏览器级端到端测试
 ├── eval/                         # 召回评测示例集（queries.example.yaml；私有集不入库）
-├── tests/                        # pytest（1466 项通过 / 1 项条件跳过；88 个测试文件）
+├── tests/                        # pytest（1686 项通过 / 1 项条件跳过；99 个测试文件）
 ├── docs/                         # 技术文档（架构全景/蒸馏/召回/wiki/模型选型/接口契约）
 ├── start.bat                     # 启动控制台（Windows）
 ├── ClearData.bat / ClearTest.bat # 清空数据 / 恢复干净测试环境
@@ -199,7 +213,7 @@ AgentMemHub/
 
 **接口文档**：对外接口（HTTP API / MCP 工具 / CLI）的完整契约见
 **[docs/API.md](./docs/API.md)**；服务运行时还有交互式文档 `/api/docs`（Swagger UI）
-与机器可读的 `/openapi.json`。
+与机器可读的 `/api/openapi.json`。
 
 **数据流（三阶段闭环）**
 
@@ -216,6 +230,11 @@ AgentMemHub/
    **wiki 不会反向影响 RAG**。详见 [docs/llm-wiki.md](docs/llm-wiki.md)。
 
 ## 快速开始
+
+> ⚠️ 4.0 起采集链路是**可选能力、默认关闭**（`ingest.enabled: false`）：`ingest` / `sync`
+> 会打印提示并退出 0。下面方式 A / B 是「要导入历史会话」时的手动流程；不采集也可以直接
+> 注册 MCP，用 `memory_save` 写入，或在面板「记忆报表 → 写入记忆」写入。要跑步骤 1、5
+> 需先把 `ingest.enabled` 设为 `true`。
 
 **方式 A — 控制台（推荐，新用户入口）**
 
@@ -368,22 +387,24 @@ hits = store.search("登录", role="tool")          # 搜索工具事件
 | `search <q> [--source] [--role] [--limit]` | 全文搜索事件正文 |
 | `export --format jsonl\|markdown [--source] [--out dir]` | 导出 |
 | `folders [--source] [--limit]` | 按文件夹统计各 Agent 会话数 |
-| `sync [--source] [--full]` | **采集 + 向量化写入记忆索引**（增量；小模型先跑完即可检索，大模型后台并发补齐）|
+| `sync [--source] [--full]` | **采集 + 向量化写入记忆索引**（增量；小模型先跑完即可检索，大模型后台并发补齐）。⚠️ **可选能力、默认关闭**：`ingest.enabled` 为 `false`（默认）时打印说明并**退出 0**，不打开采集库；记忆写入 / 召回 / wiki 编译均不受影响 |
 | `mcp [--http] [--bind H] [--port P]` | MCP 记忆网关：默认 stdio（Agent 拉起）；`--http` 常驻为 Streamable HTTP 供团队共享 |
 | `feed --action add\|list\|show\|retry\|retract\|forget\|lint\|formats\|scan\|batch` | **外部投喂转译层**：把 md / 网页 / PDF / Office / 思维导图 / 表格转译成知识库页面（与自有 wiki **并列**，`origin=external`，不进记忆与 wiki 编译）。`add` 支持"路径 / 二进制 / URL / 正文"**四形态**（CLI 侧是 `feed add <路径>` 或 `feed add --stdin`）；`scan` 只读预览、`batch` **默认不落盘**（`--apply` 才写）；`formats` 控制允许哪些后缀 —— 详见 [docs/modules/feed.md](docs/modules/feed.md) |
 | `clean [--source x] [--apply]` | 记忆清洗：删除系统注入事件（默认预览，`--apply` 才执行并重建 FTS/计数；sync 会自动只清变更会话）|
 | `score [--pending] [--limit N] [--dry-run] [--workers N] [--ids id1,id2] [--unscored-count] [--sync-episodes]` | ⚠️ **当前不生效**（入口已从控制台/面板隐藏；实测评为 neutral 居多且跑批全跳过，质量把关由蒸馏置信度 + 面板 👍/👎 承担）——命令保留备查。原功能：LLM 批量自动评分历史记忆（**增量优先**：pending_score 队列非空只评队列·定点读零全量枚举，队列空则先筛未评 id 再读正文；`--pending` 仅评队列，`--ids` 只评指定条（写后即评），`--unscored-count` 统计未评条数（只读 id），`--sync-episodes` 回填 episode.r_task；**三档 verdict 均记入跳过清单**——positive/negative 写 value、neutral 不写值但仍标记「已评」避免下次重评（dry-run 一律不记录）；网关**内容审核拒评（如智谱 1301）自动归 neutral 并记账**，不再每次卡该条报错；LLM 调用**强制直连**、不受系统代理影响，确需代理设 `AGENTMEMHUB_LLM_PROXY`）|
 | `rebuild [--mode repair\|rebuild]` | 补向量：给缺向量的记忆补嵌（repair）/ 全量重算（导入记忆后修复语义检索）|
-| `weight --ids id1,id2 [--value V]` | 记忆手动加权：锁定价值分（优先于自动聚合、不衰减）|
+| `weight <ref> [--value V] [--clear]` | 记忆手动加权：锁定价值分（优先于自动聚合、不衰减）。`<ref>` 是单条引用（`mcp_*` / `dst_*` / `unit:N`），**不支持逗号列表**；`--clear` 清除加权 |
 | `wiki --action failures\|retry --out DIR [--stage l1\|l2] [--src DIR_L1] [--workers N]` | **LLM Wiki 运维**：查看失败清单（按原因分类）/ 定向补跑失败项（只跑失败的，不全量重来）|
 | `wiki --action pending\|ignored\|drop\|restore` | **待更新记忆的查看与删除**：`pending` 列明细；`drop --ids a,b --mode soft`（不进 wiki、仍可召回）/ `--mode hard --confirm`（真删）；`ignored` 列已忽略；`restore` 取消 |
 | `wiki --action triggers\|trigger\|align\|update` | 触发器状态 / 手动触发 / 对齐审计（只读）/ 增量更新；`triggers --set-batch on\|off` **热改离线触发器总闸**（写 overrides，不用重启） |
 | `wiki --action backfill-manual\|index-pages` | `backfill-manual`：历史 Agent 直写记忆回填蒸馏表（幂等）；`index-pages`：把 L2 知识页投影进召回面（页级召回）|
 | `wiki --action full-run [--offline]` | **全量重跑**：重新归域 + 全部域重编 + 覆盖写盘（域编号会重排）。什么时候用：增量归类"撑不住"时（`align` 提示"『待整理』域已有 N 页"）—— 该重新归纳的是**域结构本身**。通道由 `wiki.full.mode`（`realtime`/`offline`）决定，`--offline` 可临时覆盖；⚠️ 编译段约 300+ 条请求，动手前自动留快照 |
 | `wiki --action batch-status\|batch-run\|batch-cancel\|batch-resubmit` | **离线批处理（MiMo Batch API，官方价是实时的 50%）**：`batch-status` 查在飞任务（厂商状态 / 进度 / 已等多久 / 建议）；`batch-run` **推进一段**（无在飞→提交、结果到位→交下一段或落盘，状态机自判）；`batch-cancel` 取消作废；`batch-resubmit` 平台侧 `validation_failed` 后用**原输入文件**重提。**收割是自动的**（开 DSH / 写记忆 / 跑任意 CLI 命令都会顺手推进一次），**发起**由离线触发器 `wiki.batch.enabled` 或手动 `batch-run` 决定，详见 [docs/modules/batch-offline.md](docs/modules/batch-offline.md) §3.4/§3.5 |
-| `memory-log [--event write\|read] [--path mcp\|http\|distill\|cli] [--grep 词] [--json]` | **记忆操作事实流**：什么时候写了/读了什么记忆（含内容全文与来源路径）|
+| `memory-log [--event write\|read\|expire\|conflict_detected\|lifecycle_archive\|lifecycle_restore\|lifecycle_conflict_resolve] [--path mcp\|http\|distill\|cli\|unknown] [--grep 词] [--json]` | **记忆操作事实流**：写了/读了什么记忆(含内容全文与来源路径)、到期收割、冲突检测与生命周期归档/恢复 |
 | `snapshot [--snapshot-action create\|list\|restore]` | 快照与回滚（索引库整库 + wiki 产物目录）|
 | `llm-config [--json]` | **配置自检**：列出各 LLM 使用点（蒸馏/评分/Wiki 一级/二级）**最终生效**的配置，并标出每项是**继承**还是**覆盖** |
+| `stale [--days 90] [--limit 200] [--json]` | **低价值记忆报表**（记忆生命周期闭环的最后一块）：列出「创建已满 N 天且最近 N 天**零召回命中**」的蒸馏/直写记忆，按 `价值×新鲜度` 升序（最该复核的在前），带 `value`/`freshness`/`hit_count`/`tier`/正文摘要。**用户已表过态的（已归档 `manual_value=0` / ⭐ 加权）不再列出**（2026-11-19 修：此前 6 条已归档的混在 1076 条候选里）。`tier` 只有两层：`conflict_old`（有未处置冲突，排最前）/ `never_hit`（其余）—— 实测同源记忆价值分完全相同，没有更多可计算的区分度。**只报告、不删除** —— 清理走 `wiki --action drop` 或面板。命中数据记在独立库 `recall_hits.db`（2026-11-07 起积累，此前老记忆一律视为未命中，属预期）|
+| `conflicts [--from-wiki] [--scan] [--list] [--resolve ID --action A] [--reset] [--json]` | **记忆冲突**：找出被新结论取代的旧记忆。**首选 `--from-wiki`**：解析 L2 页面里 LLM 已写好的 `⚠️ 矛盾/取代关系` 标注并落表（零提示词改动，实测 1361 页 → 57 条独立冲突对，抽样 8~9 成准确）；`--scan` 是规则层兜底（只认同系列模型换代/唯一端口冲突，覆盖未进 wiki 的记忆）；`--resolve` 处置 —— `superseded`（归档旧方 = ⭐ 锁 0，可逆）/ `kept_both` / `dismissed`。详见 [docs/memory-lifecycle.md](docs/memory-lifecycle.md) §11.4 |
 | `stats` / `adapters` | 统计 / adapter 状态 |
 
 > 更完整的代码与 SQL 示例（按 Agent 查询、按文件夹跨 Agent 统计、会话角色分布、直连数据库等）见 **[docs/EXAMPLES.md](./docs/EXAMPLES.md)**。
@@ -417,7 +438,7 @@ score（增量优先：队列非空只评队列·定点读引擎库，队列空�
 
 - `last_ingest.sources` — 每源上次同步水位（新鲜度信号对比基准）
 - `delta.conversations` — 变更会话集 `[{source, id, status}]`；连续两次 ingest 之间下游未消费时自动合并防丢；超 `cap`(5000) 标记 `oversized`，下游该轮回退全量扫描（正确性优先）
-- `pending_score` — 待评分 trace id 队列（评分入口**增量优先**消费：面板/控制台/`score`/`score --pending` 队列非空即只定点评这批，成功后出队、有失败整队列保留下次重试）
+- `pending_score` — 待评分 trace id 队列（评分入口**增量优先**消费：面板/控制台/`score`/`score --pending` 队列非空即只定点评这批，成功后出队、有失败整队列保留下次重试）。⚠️ **只有 `sync` 推送成功才会入队** —— 采集关闭（`ingest.enabled=false`）时它永远是空的，`score --pending` 因而无事可做、直接返回 0（这不是失败）。
 - `consumed` — 各阶段消费水位；推送有失败批次时不标记，下次 sync 重试
 
 水位文件缺失/损坏 = 无状态，下一次 ingest 仍可运行（对比基准是库本身），下游回退全量——**任何时候 `ingest --full` 都是逃生口**。
@@ -490,7 +511,7 @@ Claude Code 等支持 MCP 的 Agent harness 上——模型在会话进行中即
 | `memory_search(query, topK?, origin?, note?)` | 语义检索历史记忆（六路通道融合），返回命中条目（带**层级与来源**标注）+ 注入上下文 |
 | `memory_recent(limit)` | 最近写入的记忆时间线，快速了解近期积累 |
 | `memory_stats()` | 索引就绪状态 / 记忆总量 / 嵌入模型与 LLM 评分可用性 |
-| `memory_save(content, importance?, tags?, note?)` | 写一条记忆。`importance` 为可选档位（`high`/`normal`/`low` → 初始价值 0.8/0.6/0.4，**不传即 normal**），由 Agent 用当前推理直接判断，**无需外挂评分模型**；`tags` 为可选标签数组（面板筛选/溯源用，引擎纯透传）。即时入库并补向量，写后验证 imported，失败明确报错不伪装 |
+| `memory_save(content, importance?, tags?, type?, topic?, supersedes?, source_session_id?, source_project?, ttl_days?, note?)` | 写一条记忆。`importance` 为可选档位（`high`/`normal`/`low` → 初始价值 0.8/0.6/0.4，**不传即 normal**），由 Agent 用当前推理直接判断，**无需外挂评分模型**；`tags` 为可选标签数组（面板筛选/溯源用，引擎纯透传）；`type` 为可选记忆类型（`decision`/`fact`/`preference`/`lesson`，**不传即 fact**）；`topic` 为可选主题（≤32 字）；`supersedes` 为被取代旧记忆的数字 id（写入后落成 `agent_declared` 冲突）；`ttl_days` 为可选过期天数（0=永不过期；到期退出召回与 wiki 编译输入，账本不删，可续期/取消）；`source_session_id` 为可选**来源会话**（`dsh:<会话ID>`，也接受裸 ID 自动补 `dsh:` 前缀，其它 harness 用 `<harness>:<id>`），**只做溯源、不参与分组与召回**——不传时服务端自动推断（扫 `~/.dsh/sessions/*/` 取最近活跃会话），推断不出就留空，**留空完全正常**；⚠️ **不要为了让 Agent 填它专门多跑一次 shell**（DSH 单次 shell 约 3.3 秒，而 `memory_save` 本身中位才 5.9 秒）。`source_project` 为可选**项目**（决定记忆归入哪个桶 = wiki L1 的编译单位），可给工作目录路径 / `--D-…--` 编码 / 逻辑名；不传先推断当前工作区、再回退按日分桶。即时入库并补向量，写后验证 imported，失败明确报错不伪装 |
 | `memory_score(trace_id, polarity, note?)` | 按需对任意一条记忆打分（反馈 → 引擎即时重算 value/priority；**写后即评流程已废除**，仅用户明确要求加权时使用）|
 
 > 表中 `note?` 是这三个工具共有的**可选**参数：写一句话**操作意图**（例：`note="排查用户说的召回异常"`）。
@@ -665,7 +686,7 @@ uv run python -m agentmemhub serve       # 启动记忆面板 http://127.0.0.1:8
 | Python | `from agentmemhub.distill import run_distill; run_distill(settings)` |
 | CLI | `uv run python -m agentmemhub distill [--source X] [--limit N] [--dry-run]` |
 | 控制台 | `start.bat` → `[3] 蒸馏记忆` |
-| 面板 | 「记忆报表」页 →「蒸馏记忆」按钮（后台任务 + 进度条，两页可见） |
+| 面板 | 「统一会话 → 蒸馏记忆」子页 →「开始蒸馏」按钮（后台任务 + 进度条，跨页可见） |
 
 流程（五阶段，全本地）：
 
@@ -886,9 +907,10 @@ uv run python -m agentmemhub llm-config --json   # 机器读
 | [docs/recall-fusion.md](docs/recall-fusion.md) | 多路召回融合的机制、算法与评测数据 |
 | [docs/memory-distillation.md](docs/memory-distillation.md) | 记忆蒸馏：切片 / 合并 / 去重 / 投影全流程 |
 | [docs/llm-wiki.md](docs/llm-wiki.md) | LLM Wiki 两级编译、增量更新、触发器、失败兜底与格式修复 |
-| [docs/batch-offline-plan.md](docs/batch-offline-plan.md) | **离线批处理（Batch API）接入计划**：决策记录 D1–D6、三段式流水线状态机、里程碑追踪与风险清单（**M0–M3 已落地并实测两轮端到端，M4 开关与 M5 触发器已接核心部分；剩 M6 收尾**） |
+| [docs/batch-offline-plan.md](docs/batch-offline-plan.md) | **离线批处理（Batch API）接入计划**：决策记录 D1–D6、三段式流水线状态机、里程碑追踪与风险清单（**M0–M6 全部完成**，2026-10-04 收尾：真凭据四轮实测、假 uploader e2e 已固化、`repair_model` 兜底已接） |
 | [docs/model-selection.md](docs/model-selection.md) | LLM 模型选型与定价（含免费档与跑批注意事项） |
 | [docs/API.md](docs/API.md) | 对外契约：HTTP / MCP / CLI（含错误语义与长任务约定） |
+| [docs/project-buckets.md](docs/project-buckets.md) | **项目分桶**：MCP 记忆为何按「项目」而非「按日」归组、DSH 编码规则、历史迁移做法与踩坑 |
 | [docs/EXAMPLES.md](docs/EXAMPLES.md) | SQL / CLI / Python 查询示例 |
 | [docs/branch-divergence.md](docs/branch-divergence.md) | **历史归档**：`feat/llm-wiki` 相对 `main` 的差异记录（该分支已于 2026-10-23 删除，内容全部并入 `feat/kb-ui`，删除前打了 tag `llm-wiki-done` = `d5dd4f4`） |
 
@@ -909,6 +931,7 @@ uv run python -m agentmemhub llm-config --json   # 机器读
 | 通知与推送 | `notify.py`（**通道可插拔**）、`logs.py`（`audit_notify`） | [docs/modules/notify.md](docs/modules/notify.md) | 已写（2026-10-04） |
 | 外部投喂转译层 | `agentmemhub/feed/**`（转换器注册表 + 三段物料）、`cli.py`（`feed` 子命令）、`mcp_server.py`（`feed_add`/`feed_list`/`feed_status`） | [docs/modules/feed.md](docs/modules/feed.md) | **常用文档已适配**：md/txt · 网页（含本地另存）· 公众号 · **PDF** · **DOCX** · **PPTX** · **XLSX** · **XMIND** · **CSV/TSV**；MCP 三个投喂工具与通知已接（M5 ✅）；**面板投喂视图已落地**（清单/四形态投喂/扫描批量/重转/撤下/删除/体检/格式白名单，2026-10-22）；剩 T4 图片 OCR（见 [计划](docs/feed-adapter-plan.md)） |
 | 记忆引擎（内置 rag） | `agentmemhub/rag/**` | [docs/modules/memory-engine.md](docs/modules/memory-engine.md) | 已写（2026-10-23） |
+| 记忆生命周期 | `lifecycle.py`（service 层）、`conflicts.py`、`rag/recall_stats.py` | [docs/memory-lifecycle.md](docs/memory-lifecycle.md)（设计 + 实施记录）、[docs/lifecycle-panel-plan.md](docs/lifecycle-panel-plan.md)（M3 计划） | M1 衰减 ✅ / M2 冲突 ✅ / M3.1 数据层 ✅ + M3.2 HTTP ✅ + M3.3 面板 ✅ + M3.4 文档收尾 ✅ |
 | 面板后端网关 | `agentmemhub/web/**`、`mdmini.py` | [docs/modules/panel.md](docs/modules/panel.md) | 已写（2026-10-23） |
 | 采集与适配 | `agentmemhub/adapters/**`、`store.py`、`models.py`、`watermarks.py` | [docs/modules/ingest-adapters.md](docs/modules/ingest-adapters.md) | 已写（2026-10-23） |
 | 蒸馏与 LLM 接入 | `distill.py`、`scoring.py`、`llm.py`、`export.py` | [docs/modules/distill-llm.md](docs/modules/distill-llm.md) | 已写（2026-10-23） |
@@ -936,14 +959,27 @@ uv run python -m agentmemhub serve
 uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentmemhub.db
 ```
 
-功能：**四标签页**——「统一会话」「记忆报表」「wiki知识库」「设置」分开呈现，互不混排。
+功能：**左侧可折叠的层级侧栏**（2026-12-15 改版，替换原四标签页）——分组：**数据**（统一会话、
+记忆报表）· **知识库**（浏览 / 运维 / 投喂）· **系统**（设置）。宽屏可收成 58px 图标栏，分组可
+折叠；页面状态写进 hash（`#/convs`、`#/memories`、`#/wiki/*`、`#/ops/*`、`#/settings`），
+刷新/回退/手改地址栏都能复原；可跳转的动作在新标签页打开。
 
-**统一会话页**：Agent/工作空间多选筛选 · 服务端分页列表 · 全文搜索（FTS5+LIKE）· 统计卡与图表 ·
+**统一会话 → 会话列表**：Agent/工作空间多选筛选 · 服务端分页列表 · 全文搜索（FTS5+LIKE）·
 会话详情抽屉（用户消息/思维链/工具调用/代码补丁 全渲染，按记忆轮次分组）· 标题编辑与会话删除（真实写库）。
 每行「🧠 查看该会话记忆」直达记忆报表并自动筛选该会话；标题修改与删除**不会被后续 ingest 覆盖**
 （全局递增 `session_uid` + 用户修改保护 + 删除墓碑）。
 
-**记忆报表页**：展示目前存放的全部记忆（蒸馏终稿 ∪ Agent 手动写入，每条带来源会话与轮次锚）。
+**统一会话 → 记忆操作**（四个子页，`#/ops/{ingest,clean,distill,push}`）：**提取会话 → 清洗数据 →
+蒸馏记忆 → 写入记忆**的流水线四步；每页展示这步对应的数据现状（`GET /api/admin/overview`）
+并给该步动作；提取支持多选来源 + 整源重扫；全部为后台任务，共用全局进度条
+（同一时刻只允许一个任务）。自动评分按钮已隐藏（蒸馏置信度 + 👍/👎 已覆盖质量把关）。
+
+**记忆报表**（2026-12-15 起是五个二级子页）：**记忆列表**（`#/memories`，默认）· **检索记忆** ·
+**写入记忆** · **记忆库健康** · **生命周期**（`#/memories/{list,search,write,health,lifecycle}`）；
+同一时刻只显示一个子页，进页才取数（首屏只拉记忆列表回填徽章）。侧栏「记忆报表」徽章
+用接口的 `allTotal`（全量活跃数），筛选/搜索不会把它冲成筛选后的条数
+
+**记忆列表**：展示目前存放的全部记忆（蒸馏终稿 ∪ Agent 手动写入，每条带来源会话与轮次锚）。
 - **状态下拉**（默认「活跃」= 新型+相似，可勾选已合并/重复）+ **来源下拉**（含 **MCP** 写入项，
   与采集来源同列多选，全选/全不选）+ 类型/置信 chips + 关键字 **即时生效**
 - **表头点击排序**：类型 / 置信 / 状态 / 来源 / 来源会话 / 时间 / 分数，升降序切换；
@@ -956,20 +992,29 @@ uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentme
   两种操作都为**就地更新**（不重拉列表、不丢滚动与筛选位置）且带防连点。
   反馈语义与 MCP `memory_score` 的"历史累加"分开：面板是**当前表态**（一 unit 一条），
   累加均值会越点越钝、且无法取消，不适合人工按钮
-- **记忆库健康卡片**：把"是否正常"变成可断言的不变量——`units.updated_at` 覆盖率、
+- **记忆库健康**（独立子页，`#/memories/health`）：把"是否正常"变成可断言的不变量——`units.updated_at` 覆盖率、
   蒸馏投影一致性（投影数须等于有投影的活跃记忆数）、FTS 与向量索引一致性。
   异常时列出**可执行**的处置建议，并提供一键「回收滞留投影」（幂等，与蒸馏流程
   自动执行的是同一个函数）。同一套判据也能从命令行跑：`scripts/health_check.py`
   （退出码 0/1，可挂 CI）。
+- **生命周期**（独立子页，`#/memories/lifecycle`，M3.3）：候选归档（过期的「从未命中」记忆）·
+  冲突待处置 · 已归档恢复；归档 = 召回层 + wiki 层双层退场，所有处置二次确认
 - 来源列区分 **`MCP`**（Agent 主动写入的原子记忆，无原始会话、会话列不可点）与采集来源；
   每行标注「召回单元」与「有无原始会话」，避免误点失效链接
-- **语义检索**框（向量+全文混合评分召回，结果可点开原始会话）
-- **记忆时间线**（2026-10-23）：表头的「时间线」按钮弹出明细层，**按天分组倒序**展示原始轨迹
-  （用户输入 / Agent 输出摘要 + 分值 + 轮次锚），滚到底自动加载下一页；
-  适合回答"最近到底记了什么"（报表是**蒸馏后**的终稿，时间线是**原始**输入，两者口径不同）
-- 「记忆操作」工具栏：**提取会话入库 → 清洗数据 → 蒸馏记忆 → 写入记忆**，
-  （自动评分按钮已隐藏——蒸馏置信度 + 👍/👎 已覆盖质量把关）
-  全部为后台任务；**全局进度条**（两页可见，按百分比分级配色、结果实时回显、同一时刻只允许一个任务）
+- **检索记忆**（独立子页，`#/memories/search`）：输入检索词（回车或按钮），向量+全文混合评分召回，
+  命中列表标注层级（知识页 / 记忆 / 会话消息）与来源；结果可再筛选：**层级**（全部 / 知识页 /
+  记忆 / 会话消息）、**来源**（全部 / 知识库页面 / MCP 写入 / 手动写入 / 各采集来源）、**来源性质**
+  （全部 / 自有沉淀 / 外部投喂）、**条数**（20 / 30 / 50）。筛选是先在召回候选里过滤再截条数，
+  不会"先截断再看不到想要的层"；命中可点开原始会话/知识页（新标签页）
+- **写入记忆**（独立子页，`#/memories/write`）：网页直接写一条记忆（`POST /api/memories`），
+  不用先去 CLI/MCP。两种方式：**MCP 写入** = 与 MCP `memory_save` 同一条直写路径（units +
+  蒸馏账本 + 投影/去重，可设类型 / 重要度 / 主题 / 标签 / TTL，可被 wiki 编译，model 记
+  `memory_save(web)`）；**手动写入** = 只写召回 units（source=memory，列表里显示「手动」），
+  不进蒸馏账本、不参与 wiki 编译。重复内容返回 409（幂等去重）并提示，不会重复写
+- **记忆时间线**（2026-10-23；2026-12-18 校正）：表头的「时间线」按钮弹出明细层，**按天分组倒序**展示
+  **记忆记录**（类型、来源、内容摘要、分值、归并状态），滚到底自动加载下一页，点条目看详情。
+  数据来自 `GET /api/memories?status=all&sort=time`，**不是原始对话轨迹**；要看原始输入去「统一会话」
+- 原「记忆操作」工具栏已搬到 **统一会话 → 记忆操作**（四个子页，见上）；全局进度条跨页可见
 
 > 记忆排除（会话级/轮次级「不写入记忆」）的**后端能力保留**（`memory_exclusions` 表、
 > `/api/*/memory-exclusion`、CLI/MCP 均可用），面板 UI 自 P3 起下线——会话列表只做查看/删除/改标题。
@@ -989,7 +1034,7 @@ uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentme
   点开是速览浮层（正文 / 类型 / 置信 / 来源会话 / 轮次锚 / 去重链），可一键跳到**记忆报表**或
   **原始会话**。采集库已无该会话时**不给回跳按钮**（给了就是死链）
 
-**运维（同一页的二级视图，2026-10-18）**：`浏览 / 运维 / 投喂` 三态切换，运维页六块 ——
+**运维（知识库下的二级页面，2026-10-18；2026-12-15 起为侧栏入口）**：知识库分 `浏览 / 运维 / 投喂` 三个侧栏子页，运维页六块 ——
 
 - **健康概览**：两级一致性（`l1_ahead` 时直接提示更新）、覆盖率、死链、待更新/失败计数、
   触发器状态；**卡住的更新锁**会单独告警（`in_progress` 长期不变 ⇒ 上轮异常退出，
@@ -1017,14 +1062,16 @@ uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentme
 - ⚠️ **面板可以删素材，MCP 侧仍然不给删除** —— 那是给 Agent 的接口约束（只给写入与查看），
   人工勾选 + 二次确认是另一回事，别拿 MCP 的约束去砍面板的能力
 
-**设置页（2026-10-23）**：`agentmemhub.yaml` 的**只读**视图 —— 按模块分组、带原注释、可搜索，
-并标出哪些键正被环境变量覆盖（`AGENTMEMHUB_CONFIG` 等）。
+**设置页**：`agentmemhub.yaml` 的**可编辑**视图（2026-12-13 起，此前只读）—— 按模块分组、
+带原注释、可搜索，并标出哪些键正被环境变量覆盖（`AGENTMEMHUB_CONFIG` 等）。
 
 - 数据源是 `agentmemhub/config_doc.py`（**行扫描**，不是 `yaml.safe_load`）：保留每个键自己的注释，
   `value_raw` 保留 yaml 原文（`'8000'` 的引号、`[...]` 行内列表都不改写）
-- **只读是刻意的**：`PUT /api/config` 不存在，也没有任何代码路径会把配置写回 yaml，
-  所以中文注释**不可能被程序冲掉**。真要做"面板改配置"，正确做法是"按行号文本级定点替换"，
-  而不是把配置拆成 `config/` 多个文件（成本与收益对比见 [`docs/modules/config.md`](docs/modules/config.md) §8）
+- **写回走 `PUT /api/config`**：只替换该行**值那一段**（`config_doc.set_value`），注释 / 键顺序 /
+  缩进不动；经 `config._CONFIG_META` 白名单 → `config_write.validate_raw`（类型/范围/enum，
+  拒绝换行）→ 落盘前自检 + `.bak` + 原子写；`config_change` 审计写 `logs/web.log`；
+  响应带 `restart_required`（面板自己 `config.reset()` 立即生效，MCP / wiki 批次需重启）
+- 仍然**不拆 `config/` 目录** —— 代价与收益见 [`docs/config-editable.md`](docs/config-editable.md)
 
 设计要点：
 
@@ -1041,7 +1088,37 @@ uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentme
 - 代码用 `Path.home()` / 环境变量在运行时发现路径，**不硬编码真实用户名或绝对路径**
 - 敏感配置用示例文件给出：`.env.example`（环境变量占位）、`scripts/sensitive_scan.py`（敏感扫描）
 - 真实会话导出默认为 `exports/`（已在 `.gitignore`，勿强制推送）
+- 内部审计、验证与阶段性实施报告不入库（`AUDIT-*.md`、`docs/audit-*`、`docs/slim-4.0-plan.md` 仅留本地）
 - 详细规则见 [SECURITY.md](./SECURITY.md)
+
+## 4.0 已知问题与待办
+
+> 截至 **v4.0.0（2026-12-22）**，全量自动化测试为 **1911 passed / 1 skipped**。
+> 以下是当前版本已确认、但尚未完成或明确暂缓的事项，按优先级排列；修复后请同步更新本节与相关模块文档。
+
+### 待解决（功能与运行可靠性）
+
+- [ ] **检索评分口径**：跨通道融合的分数量纲尚未统一校准；会话级评分与人工评分的口径仍需收敛。
+- [ ] **全量重建的多模型一体化**：全量重建尚未把多模型向量重算并入同一条流水线，换模型或补向量仍需分步执行。
+- [ ] **投喂安全加固**：网页图片总量限制、ZIP/PDF 解压膨胀上限、上传大小与异步阻塞治理尚未完成；撤下素材后的重投影仍在请求前台执行，批量投喂还未落完整任务日志。
+- [ ] **增量与导入健壮性**：分阶段水位合并、非 UTF-8 附件与异常 frontmatter 处理、其余固定 `.tmp` 的原子写、混合域缺 `from_files` 的补齐仍需处理；排除/删除会话目前默认只退出召回，账本清理语义待明确。
+- [ ] **CLI 失败语义**：`sync` 在向量化失败时仍需统一返回非零退出码。
+- [ ] **已进 wiki 记忆的删除**：[docs/memory-deletion.md](docs/memory-deletion.md) 的软删除与引用状态设计尚未实施；当前仅支持删除尚未进入 wiki 的待更新记忆。
+- [ ] **投喂图片 OCR**：图片识别（T4）尚未实现，其余常见文档格式已支持。
+- [ ] **其余 P2 级健壮性项**：按后续批次排期，优先处理会影响数据安全或静默失效的条目。
+
+### 已知限制（低风险，不阻塞 4.0 发布）
+
+- **快照恢复边界**：`wiki_only` 恢复仍会校验同快照里的 DB 备份，数据库备份损坏会挡住仅恢复 wiki 的请求；“live DB 原本存在 + wiki 换名失败 → 保护快照回写 DB”尚缺专门回归。
+- **格式白名单**：无后缀输入始终放行，显式空名单或坏状态文件 fail-closed 返回空名单时仍不会拦无后缀文件/URL；当前语义按“后缀禁止”理解。
+- **身份回填探测**：每次建立索引连接仍执行一次 `memory_hash IS NULL` 的 `LIMIT 1` 探测；数据量增大后高频写入可能有毫秒级可见开销。
+- **投喂细枝末节**：带 query 的 URL 在部分提示文案里后缀展示不够干净；`ingest_text(source_ref=URL)` 仍受后缀白名单约束，`--stdin --source-ref <URL>` 暂不能直接按 URL 推断格式。
+- **极端脏数据提示**：手工构造或异常遗留为 `invalidated` 的冲突若再次声明取代，当前兜底仍可能显示“待人工处理”，不会自动恢复或删除数据。
+
+### 验证与运维边界
+
+- 面板的**删除 / 恢复 / 清空**等破坏性动作只做了后端与流程测试，尚未做完整浏览器点击回归；浏览器手工验证覆盖了读路、筛选与配置写回双方向。
+- 真实库升级前请先停掉旧面板 / MCP / CLI 进程并备份；`units.memory_hash` 回填幂等，但旧进程不会写新列。历史 manifest 若曾由旧逻辑写成假基线，需要先做覆盖诊断，再决定是否重编。
 
 ## Roadmap
 
@@ -1061,6 +1138,17 @@ uv run python -m agentmemhub serve --port 9000 --no-open --db D:/path/to/agentme
 - [x] MCP 写后即评（memory_score 工具 + save-memory Skill 独立仓：触发纪律/生效前提/逻辑归属）
 - [x] 导入数据质量（meta 幽灵轮剔除、纯工具轮标题兜底、恢复环境整源丢失修复）
 - [x] 增量同步架构（会话级清单对比 → upsert → watermarks 变更集贯通 clean/push；评分增量优先·定点读零全量枚举；cap 超限回退全量；默认数据目录收进项目内 database/）
+
+### v4.0.0（2026-12-22）4.0 稳定版：瘦身、可编辑配置、TTL 与面板重构
+
+- [x] **采集可选、默认关闭**：`ingest.enabled` 默认 `false`，`sync` 给出提示并以 0 退出；采集代码保留，可按配置重新开启，MCP 直写、记忆召回与 wiki 编译不受影响。
+- [x] **配置可内联编辑**：设置页按模块分组展示原注释与体检结果；新增 `GET /api/config/schema` 与 `PUT /api/config`，文本级定点写回原 yaml，经白名单、类型校验、落盘回读自检、`.bak` 与原子写保护；保存后提示是否需要重启。
+- [x] **记忆生命周期增强**：`memory_save` 支持 `topic`（≤32 字）、`supersedes`（声明式取代并归档旧方）、`ttl_days`（到期退出召回与 wiki 编译输入，账本不删）；面板支持过期列、含过期筛选、取消/续期；重复提交与面板 409/503 错误分类已收敛。
+- [x] **项目桶与来源**：支持 `source_project`（显式路径 / 编码 / 逻辑名，或按会话活动推断）与 `source_session_id`（仅溯源）；项目桶成为 wiki L1 的编译单位，历史数据可通过迁移脚本分桶。
+- [x] **面板信息架构重构**：顶部标签改为可折叠左侧层级侧栏；统一会话瘦身并新增「记忆操作」四子页（提取/清洗/蒸馏/写入）；记忆报表拆为列表、检索、写入、健康、生命周期五子页；知识库保留浏览、运维、投喂三视图。
+- [x] **可靠性与数据安全加固**：`units.memory_hash` 稳定身份与回填；归档/恢复/TTL 双投影一致；快照改为在线备份与原子替换并带 wiki 目录回退；wiki 单飞行改为跨进程字节锁；移除 `force` 死接口；投喂格式白名单前移到读取/出网前。
+- [x] **版本与文档同步**：包、MCP Server、Web API 与 `uv.lock` 统一为 `4.0.0`；README、`docs/API.md` 与各模块文档同步；内部审计/验证报告只留本地，不进入公开仓库。
+
 ### v2.0（2026-09-10）记忆引擎自研内核
 
 - [x] 内置记忆引擎 `agentmemhub.rag`（向量化 / 六路通道融合召回 / 价值评分，进程内直调、无独立服务）
@@ -1228,7 +1316,7 @@ RAG 优化「能不能捞到」，wiki 优化「有没有结构」；**wiki 不�
       中断不了阻塞中的 `recv`，实测无效）。同时消除 `call_json(tries=3)` ×
       `complete_json(max_retries=2)` 的**重试叠乘**（最坏 9 次）
 - [x] **陈旧「更新进行中」判为异常退出**：`update_started_at` 只是面板展示标记、**不是锁**；
-      真正的互斥是 `logs/wiki_update.lock` 文件锁（`O_CREAT|O_EXCL`，3 小时自动过期）
+      真正的互斥是 `logs/wiki_update.lock` 上的操作系统字节锁（进程退出自动释放，不按时间猜过期）
       —— 早先把它当成锁告警过一次，是**假告警**
 - [x] **日志与进度口径**：`pages` 报「本轮编译页数」而非「域总页数」（否则会以为编了 200 页
       实际只编了 2 页）；面板进度条接上 `[N/M]` 百分比，并把细分/域规划/LLM 调用事件一并转出
@@ -1252,4 +1340,3 @@ RAG 优化「能不能捞到」，wiki 优化「有没有结构」；**wiki 不�
 - [ ] 更多 Agent（Claude Code / Cursor / Gemini CLI / CodeBuddy）
 - [ ] 记忆折叠压缩（超长会话压缩、相邻轮折叠）
 - [ ] 存储扩展（单库增长的按 source 分片/归档；data_root 已参数化，见 watermarks 扩展点设计）
-

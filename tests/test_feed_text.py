@@ -338,6 +338,8 @@ def test_URL投喂已实现但沙箱下不出网(cfg):
 
 
 def test_失败_未知类型不静默跳过(tmp_path, cfg):
+    # 显式允许 .xyz，专门测试“白名单内但没有转换器”的路径；默认拒绝见下方。
+    cfg.feed = lambda: {"accept": {"exts": [".xyz"]}}
     p = tmp_path / "x.xyz"
     p.write_bytes(b"unknown-format-bytes")
     r = ingest(str(p), config=cfg, log=lambda *_: None)
@@ -345,8 +347,18 @@ def test_失败_未知类型不静默跳过(tmp_path, cfg):
     assert "没有转换器" in r["error"]
 
 
+def test_默认白名单拒绝未知与legacy后缀_不落raw(tmp_path, cfg):
+    for name in ("secret.exe", "old.doc"):
+        p = tmp_path / name
+        p.write_bytes(b"not-allowed")
+        r = ingest(str(p), config=cfg, log=lambda *_: None)
+        assert not r["ok"] and r["error_kind"] == "unsupported_format"
+        assert not r.get("raw_path")
+
+
 def test_失败_原件已落盘且登记failed(tmp_path, cfg):
     """转译失败**不删原件** —— 换更好的转换器版本后可以重转（三段保留的价值）。"""
+    cfg.feed = lambda: {"accept": {"exts": [".xyz"]}}
     p = tmp_path / "x.xyz"
     p.write_bytes(b"unknown-format-bytes")
     r = ingest(str(p), config=cfg, log=lambda *_: None)
@@ -513,7 +525,7 @@ def test_投喂详情能看到转换后的正文(monkeypatch, tmp_path):
 
     from fastapi.testclient import TestClient
     from agentmemhub.web.app import create_app
-    c = TestClient(create_app())
+    c = TestClient(create_app(), base_url="http://127.0.0.1:8086")
     r = c.get("/api/feed/content/" + doc_id)
     assert r.status_code == 200, r.text
     j = r.json()
@@ -532,7 +544,7 @@ def test_投喂正文_没有交付物时明确拒绝(monkeypatch, tmp_path):
 
     from fastapi.testclient import TestClient
     from agentmemhub.web.app import create_app
-    c = TestClient(create_app())
+    c = TestClient(create_app(), base_url="http://127.0.0.1:8086")
     r = c.get("/api/feed/content/" + "x" * 16)
     assert r.status_code == 409
     assert "失败" in r.json()["detail"] or "failed" in r.json()["detail"]
@@ -571,7 +583,7 @@ def test_投喂正文_路径越界被拦(monkeypatch, tmp_path):
 
     from fastapi.testclient import TestClient
     from agentmemhub.web.app import create_app
-    c = TestClient(create_app())
+    c = TestClient(create_app(), base_url="http://127.0.0.1:8086")
     r = c.get("/api/feed/content/" + "y" * 16)
     assert r.status_code == 400
     assert "越界" in r.json()["detail"]

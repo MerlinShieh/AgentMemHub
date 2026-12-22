@@ -35,18 +35,21 @@ from agentmemhub.rag.runtime import get_active_embedder, get_embedder
 from agentmemhub.rag.search import Hit, hybrid_search
 
 _SETTINGS: Optional[Settings] = None
+_SETTINGS_KEY: tuple[str, object] | None = None
+_INJECTED = False
 
 
 def _derive_settings() -> Settings:
-    """以 hub 根 models.json 为模型锚，但索引/源库路径跟随 AgentMemHub data_dir。
+    """以 `agentmemhub.yaml` 的 `rag.models` 为模型锚，但索引/源库路径跟随 data_dir。
 
     这样测试沙箱（AGENTMEM_HUB_DATA_DIR）与生产单一真源天然一致：
     index_db=<data_dir>/session_rag.db，source_db=config.db_path。
     """
     from agentmemhub import config
-    base = load_settings()                      # 校验 models.json + 模型文件齐全
+    from agentmemhub.paths import active_data_dir
+    base = load_settings()                      # 校验 rag.models + 模型文件齐全
     cfg = config.config()
-    data_dir = cfg.data_dir
+    data_dir = active_data_dir()
     return dataclasses.replace(
         base,
         root=data_dir.parent if base.root != data_dir else base.root,
@@ -66,23 +69,37 @@ def _hub_log_dir():
 
 
 def settings() -> Settings:
-    global _SETTINGS
-    if _SETTINGS is None:
+    global _SETTINGS, _SETTINGS_KEY
+    if _INJECTED and _SETTINGS is not None:
+        return _SETTINGS
+    # 配置 PUT 后 `config.reset()` 会换掉单例；只清 config 不够，这里必须
+    # 跟着目录签名失效，否则同一进程仍会用旧数据目录与旧模型清单。
+    from agentmemhub import config as hub_config
+    cfg = hub_config.config()
+    # 存对象本身而不是 id(cfg)：id 在对象回收后可被复用，会把旧 Settings
+    # 错配给一份新配置。强引用只在当前缓存命中期间保留，旧对象随 key 替换释放。
+    key = (str(cfg.data_dir), cfg)
+    if _SETTINGS is None or _SETTINGS_KEY != key:
         _SETTINGS = _derive_settings()
+        _SETTINGS_KEY = key
     return _SETTINGS
 
 
 def configure(settings: Settings) -> None:
     """测试/启动期注入（tmp 沙箱隔离用），同时清空 embedder 缓存避免跨库串味。"""
-    global _SETTINGS
+    global _SETTINGS, _SETTINGS_KEY, _INJECTED
     _SETTINGS = settings
+    _SETTINGS_KEY = None
+    _INJECTED = True
     from agentmemhub.rag.runtime import reset_embedders
     reset_embedders()
 
 
 def reset_settings() -> None:
-    global _SETTINGS
+    global _SETTINGS, _SETTINGS_KEY, _INJECTED
     _SETTINGS = None
+    _SETTINGS_KEY = None
+    _INJECTED = False
 
 
 def _conn() -> sqlite3.Connection:
@@ -116,8 +133,12 @@ def resolve_unit_id(conn: sqlite3.Connection, ref: str) -> Optional[int]:
 
 
 def _group_key(r: sqlite3.Row) -> str:
-    if r["source"] == "memory":
-        return f"unit:{r['id']}"          # 原子记忆一单元一轮
+    # 蒸馏记忆（role='distilled'）与 Agent 原子记忆**各自成轮**：
+    # 它们的正文是"一条结论"，不是一段对话。
+    # 若按 turn_key 并进原对话轮，一次评分会覆盖同轮的多条记忆（实测一轮最多
+    # 3 条蒸馏行），而且评的是对话质量而不是这条记忆本身的价值。
+    if r["role"] == "distilled" or r["source"] == "memory":
+        return f"unit:{r['id']}"          # 一条记忆一轮
     if r["turn_key"]:
         return f"t:{r['source']}/{r['conversation_id']}/{r['turn_key']}"
     return f"unit:{r['id']}"
@@ -134,6 +155,15 @@ def _rows_to_traces(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         users = [r for r in g if r["role"] == "user"]
         agents = [r for r in g if r["role"] == "assistant"]
         anchor = users[0] if users else g[0]
+        user_text = "\n".join(r["text"] for r in users)
+        agent_text = "\n".join(r["text"] for r in agents)
+        if not user_text and not agent_text:
+            # 组内既没有 user 也没有 assistant（蒸馏记忆这类「一条结论一轮」）：
+            # 正文本身就是被评估对象，放进 agentText 让评分拿得到。
+            # 缺了这一步，`role='distilled'` 的行会因两个字段都空而被
+            # `turn_refs` 当空壳剔除 —— 蒸馏记忆就永远评不到。
+            agent_text = "\n".join(
+                r["text"] for r in g if (r["text"] or "").strip())
         vals = [r["value"] for r in g if r["value"] is not None]
         manuals = [r["manual_value"] for r in g if r["manual_value"] is not None]
         out.append({
@@ -141,8 +171,12 @@ def _rows_to_traces(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
             "ts": int(anchor["time"] or 0) * 1000,
             "episodeId": anchor["conversation_id"],
             "sessionId": anchor["conversation_id"],
-            "userText": "\n".join(r["text"] for r in users),
-            "agentText": "\n".join(r["text"] for r in agents),
+            "userText": user_text,
+            "agentText": agent_text,
+            # 评分输入形态：对话轮按「用户/助手」拼，记忆按「记忆内容」给 ——
+            # 把一条蒸馏结论硬塞进「用户：… 助手：…」的模板会误导三轴判断。
+            "kind": ("memory" if (anchor["role"] == "distilled"
+                                  or anchor["source"] == "memory") else "dialogue"),
             "summary": (anchor["title"] or "")[:200],
             # 手动加权优先于自动聚合值（与 ValueStore.values 的读取口径一致）
             "value": manuals[0] if manuals else (vals[0] if vals else 0.0),
@@ -376,30 +410,62 @@ def search(agent: str, query: str, *, k: int = SEARCH_MAX_HITS,
             # 命中的通道集合。字面通道（fts/ident/phrase）说明**查询词真的出现
             # 在文本里** —— 终审的"低分字面兜底席"靠它判定（见 safe_cutoff_hits）
             "signals": sorted(h.signals),
+            # 内部用：生命周期命中统计要按 unit 记账，而 DTO 只带 refId。
+            # 记录后立刻从响应里剔除（见下方）。
+            "_uid": h.unit_id,
         })
     if curate:
         # 相关度截断：阈值与席位都来自**召回档位**（rag.retrieval.recall_level）
         # ——档位越高越宽松（详见 rag/config.py 的 RECALL_LEVELS）
         policy = st.page_policy
         profile = st.recall_profile
+        # 档位给默认席位，但调用方显式要更多时必须满足（MCP topK 上限 30、
+        # 面板 top=50）；否则“传了 k=30 仍只回 20 条”是静默截断。
+        max_keep = max(int(k or 0),
+                       int(profile.get("search_max_hits") or SEARCH_MAX_HITS))
         dto_hits = safe_cutoff_hits(
-            dto_hits, max_keep=SEARCH_MAX_HITS,
+            dto_hits, max_keep=max_keep,
             floor_ratio=float(profile.get("curate_floor", 0.7)),
             page_max_keep=int(policy.get("max_in_results", 5)),
             literal_seats=int(profile.get("nonpage_literal_seats", 1)))
+    # 命中统计必须记**最终返回**的这批（2026-12-08 修）。
+    # 此前埋在 `hybrid_search` 出口，记的是**终审截断之前**的列表 —— 被
+    # `safe_cutoff_hits` 切掉的条目也 `hit_count+1`、`last_hit_at` 刷新，于是：
+    #   · 衰减续命锚点被"用户从没看见过的记忆"顶前；
+    #   · `never_hit` 分层失真 ⇒ 本该被清理的条目永远进不了生命周期候选；
+    #   · eval / bench 的查询也会计入（它们直接调 `hybrid_search`）。
+    try:
+        from agentmemhub.rag.recall_stats import record_hits
+        record_hits(st.index_db, [d["_uid"] for d in dto_hits if "_uid" in d])
+    except Exception as e:                       # 旁路：统计失败绝不影响检索
+        _log().warning("召回命中统计失败（不影响检索结果）: %s", e)
+    for d in dto_hits:
+        d.pop("_uid", None)
     ctx = "\n".join(f"- {d['snippet'][:160]}" for d in dto_hits[:3])
     return {"hits": dto_hits, "injectedContext": ctx,
             "tierLatencyMs": {"rag": round((time.perf_counter() - t0) * 1000)}}
 
 
 def traces_list(limit: int = 20, offset: int = 0) -> dict:
-    """GET /api/v1/traces?groupByTurn=1 的 rag 实现（时间倒序轮次视图）。"""
+    """GET /api/v1/traces?groupByTurn=1 的 rag 实现（时间倒序轮次视图）。
+
+    ⚠️ **offset 只能应用一次**（2026-12-08 修）：此前 SQL 用 `OFFSET offset*3`
+    跳 unit、再对 trace 列表切 `[offset:offset+limit]` —— 双重跳，`offset>0`
+    时返回的是"大约第 4×offset 条开始的窗口"，还可能凑不满 limit。
+    现在改成"取足够覆盖 offset+limit 条 trace 的 unit 窗口，只在 trace 层切一次"。
+
+    `total` 仍返回 **unit 总数**（不是 trace 数）—— 前端把它当"共有多少条记录"
+    展示，翻页按 `nextOffset` 走。要精确 trace 数需要按 `_group_key` 聚合，
+    成本与收益不成比例。
+    """
     conn = _conn()
     try:
         total = conn.execute("SELECT COUNT(*) FROM units").fetchone()[0]
+        # 每个 trace 平均约 1~3 个 unit；上界封顶避免深翻页退化成全表扫描
+        fetch_n = min((offset + limit) * 3, 6000)
         rows = conn.execute(
-            _SELECT_TRACE + " ORDER BY u.time DESC, u.id DESC LIMIT ? OFFSET ?",
-            (limit * 3, offset * 3)).fetchall()
+            _SELECT_TRACE + " ORDER BY u.time DESC, u.id DESC LIMIT ?",
+            (fetch_n,)).fetchall()
         traces = _rows_to_traces(rows)[offset:offset + limit]
         return {"traces": traces, "limit": limit, "offset": offset,
                 "total": total, "nextOffset": offset + limit}
@@ -439,7 +505,20 @@ def save_memory_trace(
     try:
         if tid and conn.execute("SELECT 1 FROM units WHERE legacy_id=?",
                                 (tid,)).fetchone():
-            return {"imported": 0, "skipped": 1}
+            # 与下面的内容级重复同因：这不是“重试稍后”的临时失败，而是
+            # 召回侧已有同一条。调用方要据此继续检查账本，修复旧的半成功。
+            return {"imported": 0, "skipped": 1, "reason": "duplicate_content"}
+        # 内容级兜底（2026-12-08）：历史 `_trace_id` 把毫秒时间戳拼进了哈希，
+        # 所以库里存在「同一内容多行」的存量（`src_id` 相同、`legacy_id` 不同）。
+        # 幂等键改成内容锚之后，新写法还要挡住这些存量 —— 否则每写一次就再加
+        # 一行，而归档按 `src_id` 只能锁到其中一行，另一行仍会被召回。
+        _anchor = content_anchor(text)
+        _dup = conn.execute(
+            "SELECT id FROM units WHERE source='memory' AND src_id=?"
+            " ORDER BY id LIMIT 1", (_anchor,)).fetchone()
+        if _dup is not None:
+            return {"imported": 0, "skipped": 1, "unit_id": int(_dup[0]),
+                    "reason": "duplicate_content"}
         emb = embedder or get_active_embedder(st)
         ensure_vec_table(conn, st.active_spec)
         multi: list[tuple] = []
@@ -452,18 +531,23 @@ def save_memory_trace(
         if tags:
             tags_json = json.dumps([str(x) for x in tags], ensure_ascii=False)
         _origin = origin if origin in ("native", "external") else "native"
+        from agentmemhub.memory_identity import canonical_hash
+        _mem_hash = canonical_hash(text)
         ts_s = int((ts or time.time() * 1000) // 1000)
         with conn:
+            # 先拿写锁再算 MAX(seq)：SELECT 与 INSERT 分开时两个进程会读到
+            # 同一个最大值，后到者撞 UNIQUE(source, conversation_id, seq)。
+            conn.execute("BEGIN IMMEDIATE")
             seq = conn.execute(
                 "SELECT COALESCE(MAX(seq),0)+1 FROM units"
                 " WHERE source='memory'").fetchone()[0]
             cur = conn.execute(
                 "INSERT INTO units(source, conversation_id, seq, role,"
                 " turn_key, src_id, time, title, text, chars, legacy_id,"
-                " tags, origin, updated_at)"
-                " VALUES('memory','mcp',?,'user','mcp',?,?,?,?,?,?,?,?,?)",
-                (seq, content_anchor(text), ts_s, "记忆", text, len(text),
-                 tid or None, tags_json, _origin, int(time.time())))
+                " tags, origin, updated_at, memory_hash)"
+                " VALUES('memory','mcp',?,'user','mcp',?,?,?,?,?,?,?,?,?,?)",
+                (seq, _anchor, ts_s, "记忆", text, len(text),
+                 tid or None, tags_json, _origin, int(time.time()), _mem_hash))
             for s, vecs in multi:
                 conn.execute(
                     f"INSERT OR REPLACE INTO {s.vec_table}"
@@ -534,6 +618,13 @@ def rebuild_embeddings(mode: str = "repair", limit: int = 500,
     只会让那部分内容在另一模型下"隐形"。
     """
     st = settings()
+    if mode == "rebuild":
+        # 此前这里**什么都不做却返回 `done: True`**（面板/CLI 显示"任务成功"）。
+        # 全量重嵌是 `agentmemhub reembed --model <id>` 的职责（按模型遍历全部
+        # units，耗时长且可能花大钱），不该藏在一个"补缺失"的接口里。
+        raise ValueError(
+            "rebuild 模式已停用：全量重嵌请用 `agentmemhub reembed --model <id>`；"
+            "本接口只做 repair（补缺失向量）")
     conn = _conn()
     try:
         specs = write_models(st)
@@ -670,9 +761,38 @@ def all_traces() -> list[dict]:
     return out
 
 
-def turn_refs() -> list[str]:
-    """全量轮次锚 id 列表（scoring list_trace_ids 的 rag 等价物）。"""
-    return [t["id"] for t in all_traces()]
+def turn_refs(*, scorable_only: bool = True) -> list[str]:
+    """全量轮次锚 id 列表（scoring list_trace_ids 的 rag 等价物）。
+
+    `scorable_only=True`（默认）只返回**真能评的**：评分把 user/agent 正文
+    截断后送 LLM，正文为空的条目进 `evaluate_trace` 第一句就
+    `return "neutral"` —— 不烧 LLM 钱，但会被写进已评清单（`scored_traces.json`），
+    并且让 `score --unscored-count` 的数字虚高。
+
+    2026-10-29 实测：3867 条里 **1197 条**是这种空壳 —— wiki 页面 636、
+    `dst_` 蒸馏投影 236（正文在 `distilled_memories`，`units.text` 为空）、
+    纯工具轮次 325。剔除后 `--unscored-count` 从 3837 降到约 2670。
+
+    判据只用「有没有正文」，不按 `source` 硬列：将来接新数据源不必回来改这里。
+    显式点名评某条（`score --ids` / `--pending`）不受此限 —— 那是调用方的意图。
+
+    **去重**：多个轮次组可能共享同一个 `legacy_id`（`_rows_to_traces` 拿锚点的
+    legacy_id/src_id 当 trace id，不同会话里同源写入会撞），实测 2670 条里有
+    302 条重复。不去重会让 `--unscored-count` 虚高、`score --all` 的进度分母也虚高
+    （下游 `traces_by_ids` 是按 turn_key 去重的，同一 id 只会评一次）。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in all_traces():
+        if scorable_only and not ((t.get("userText") or "").strip()
+                                  or (t.get("agentText") or "").strip()):
+            continue
+        tid = t["id"]
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append(tid)
+    return out
 
 
 def sync_episode_r_task(trace_ids=None) -> dict:
@@ -710,9 +830,13 @@ def traces_by_ids(ids: set[str]) -> list[dict]:
             if uid is None:
                 continue
             row = conn.execute(
-                "SELECT source, conversation_id, turn_key FROM units WHERE id=?",
+                "SELECT source, conversation_id, turn_key, role FROM units WHERE id=?",
                 (uid,)).fetchone()
-            if row["turn_key"] and row["source"] != "memory":
+            # 与 `_group_key` 保持同一口径：蒸馏记忆是「一条记忆一轮」，
+            # 不能按 turn_key 展开回原对话（否则 `score --ids <某条记忆>`
+            # 会顺带评掉同轮的全部对话与其同伴记忆 —— 实测点 1 条评了 8 条）。
+            if (row["turn_key"] and row["source"] != "memory"
+                    and row["role"] != "distilled"):
                 key = f"t:{row['source']}/{row['conversation_id']}/{row['turn_key']}"
                 if key in seen:
                     continue

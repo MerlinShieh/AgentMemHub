@@ -160,11 +160,15 @@ def ingest_any(*, source: str, value: Any, filename: str = "", encoding: str = "
 
 def _format_msg(name: str, cfg) -> str:
     """格式被挡时的提示 —— 带上当前允许清单（否则用户只知道"进不来"）。"""
-    from .formats import allowed_exts
+    from .formats import allowed_exts, legacy_exts
+    suffix = Path(str(name)).suffix.lower()
+    if suffix in set(legacy_exts()):
+        return ("不支持的格式：%s（Word 97-2003 老格式）—— "
+                "请用 Word 另存为 .docx 后重新投喂" % suffix)
     allowed = allowed_exts(cfg)
     return ("不支持的格式：%s（当前允许：%s）—— 改配置 `feed.accept.exts`，"
             "或调 `PUT /api/feed/formats`"
-            % (Path(str(name)).suffix or "（无后缀）",
+            % (suffix or "（无后缀）",
                "、".join(allowed) if allowed else "（空清单，已被显式禁止）"))
 
 
@@ -277,9 +281,13 @@ def ingest_batch(*, paths: Any = None, roots: Any = None, recursive: bool = True
                 pass
         # notify_too=False：批量**不逐条通知** —— 一次几百份、标题各不相同，
         # 去重窗口形同虚设 ⇒ 用户手机被刷爆。批量的通知在结束时发**一条汇总**。
-        r = ingest(t, kind="", force=force, dry_run=dry_run, config=config,
-                   notify_too=False,
-                   log=(lambda *_a: None) if on_progress else log)
+        try:
+            r = ingest(t, kind="", force=force, dry_run=dry_run, config=config,
+                       notify_too=False,
+                       log=(lambda *_a: None) if on_progress else log)
+        except Exception as e:                # noqa: BLE001 —— 一条真正炸出兜底也隔离
+            r = {"ok": False, "skipped": "", "error": "%s: %s" % (
+                type(e).__name__, str(e)[:200]), "error_kind": "io"}
         items.append(r)
         if r.get("ok") and r.get("skipped"):
             skipped += 1
@@ -393,10 +401,10 @@ def render_kb_page(doc: FeedDocument) -> str:
     return "\n".join(lines)
 
 
-def ingest(ref: str, *, kind: str = "", force: bool = False,
-           dry_run: bool = False, config=None, log=print,
-           data_override: Optional[bytes] = None,
-           notify_too: bool = True) -> dict[str, Any]:
+def _ingest_core(ref: str, *, kind: str = "", force: bool = False,
+                 dry_run: bool = False, config=None, log=print,
+                 data_override: Optional[bytes] = None,
+                 notify_too: bool = True, _state: dict | None = None) -> dict[str, Any]:
     """投喂一个本地文件（URL 归 M3）。返回结构化结果，**失败也返回**（不抛）。
 
     返回字段：`ok / skipped / doc_id / converter / kb_path / quality /
@@ -410,6 +418,7 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
     res: dict[str, Any] = {
         "ref": str(ref), "ok": False, "skipped": "", "doc_id": "", "kind": kind,
         "converter": "", "kb_path": "", "raw_path": "", "title": "",
+        "mirror_path": "",
         "quality": 0.0, "warnings": [], "error": "", "error_kind": "",
         "low_quality": False, "dry_run": bool(dry_run),
     }
@@ -434,6 +443,15 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
         # 自动判型（URL 不说 kind 也能跑）；`mp.weixin.qq.com` 走特化转换器
         kind = "wechat" if "mp.weixin.qq.com" in str(ref).lower() else "url"
         res["kind"] = kind                  # ⚠️ res 在判型**之前**就建好了，这里要回填
+    # 白名单必须在取字节之前：被禁格式不能先出网下载/整读入内存再拒绝。
+    # 重定向后的最终 URL 到下面取字节后还会再判一次。
+    from . import formats as _fmts_early
+    _early_ext = Path(urlparse(str(ref)).path).suffix.lower()
+    if not _fmts_early.is_allowed(str(ref), config=cfg):
+        # 全部入口统一：URL 与本地路径、已知后缀与未知/legacy 后缀都必须
+        # 先过白名单；不认识的格式同样不能先读入 raw 再交给识别器。
+        return _fail(_format_msg(str(ref), cfg), "unsupported_format",
+                     retryable=False)
     if data_override is not None:
         data = data_override
         # 重转时来源可能已不在（用户删了下载目录 / URL 也是）—— 扩展名/标题回落到 ref
@@ -472,10 +490,19 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
     suffix = (src.suffix if src and src.suffix else url_path.suffix)
     stem = (src.stem if src and src.stem else url_path.stem) or "document"
     mtime = int(src.stat().st_mtime) if (src and src.is_file()) else 0
+    # 格式白名单必须落在唯一写入口 ingest()：批量直调与 CLI feed add 都绕过
+    # 旧的上层 ingest_any 检查；dry-run 也要先判，别“演练可过、真跑被拒”。
+    from . import formats as _fmts
+    _ext = Path(urlparse(str(ref)).path).suffix.lower()
+    if not _fmts.is_allowed(str(ref), config=cfg):
+        return _fail(_format_msg(str(ref), cfg), "unsupported_format",
+                     retryable=False)
 
     sha = sha256_of(data)
     doc_id = doc_id_of(sha)
     res["doc_id"] = doc_id
+    if _state is not None:
+        _state["doc_id"] = doc_id
 
     store = MaterialStore(root=paths["store"], kb_dir=paths["kb"])
     dry = bool(dry_run)
@@ -497,13 +524,21 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
         res["doc_id"] = doc_id
         res["updated_existing"] = True
     try:
-        if prev_url is not None and prev_url.get("sha256") == sha:
-            # 同 URL 且字节没变 ⇒ 真幂等
+        _url_live = (prev_url is not None and prev_url.get("status") == "published"
+                     and (not prev_url.get("kb_path")
+                          or store.kb_file(prev_url["doc_id"]).is_file()))
+        if _url_live and prev_url.get("sha256") == sha and not force:
+            # 同 URL 且字节没变 ⇒ 真幂等。**`force` 必须放行**（2026-12-08 修）：
+            # `reconvert()` / `retry()` 传的正是 `force=True` + raw 里的同一份字节，
+            # 它们要的是"用新转换器重跑转译"，不是"重新投喂"。此前这里忽略 force，
+            # 于是 URL 素材的「重转」永远返回"已投喂过"，转换器根本没跑，
+            # 而结果字段还是 `ok=True` —— 最隐蔽的一类失效。
             res.update(ok=True, skipped="duplicate", doc_id=prev_url["doc_id"],
                        title=prev_url.get("title") or "",
                        converter=prev_url.get("converter") or "",
                        kb_path=prev_url.get("kb_path") or "",
                        raw_path=prev_url.get("raw_path") or "",
+                       mirror_path=prev_url.get("mirror_path") or "",
                        quality=float(prev_url.get("quality") or 0.0),
                        error="", error_kind="")
             _audit(event="feed_skipped", kind=kind, doc_id=prev_url["doc_id"],
@@ -513,11 +548,15 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
             return res
         if prev_url is not None:
             log("[i] 同 URL 已存在 ⇒ 原地更新（doc_id=%s 不变）" % doc_id)
-        if prev and not force:
+        _prev_live = (prev is not None and prev.get("status") == "published"
+                      and (not prev.get("kb_path")
+                           or store.kb_file(prev["doc_id"]).is_file()))
+        if _prev_live and not force:
             # 幂等：同字节已投喂过。**不是失败** —— 如实回报并附既有状态
             res.update(ok=True, skipped="duplicate", doc_id=prev["doc_id"],
                        title=prev.get("title") or "", converter=prev.get("converter") or "",
                        kb_path=prev.get("kb_path") or "", raw_path=prev.get("raw_path") or "",
+                       mirror_path=prev.get("mirror_path") or "",
                        quality=float(prev.get("quality") or 0.0),
                        error="", error_kind="")
             _audit(event="feed_skipped", kind=kind, doc_id=prev["doc_id"],
@@ -601,18 +640,27 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
                quality=doc.quality, warnings=list(doc.warnings))
         log("[+] 转译完成：%s（%d 字，质量 %.2f）"
             % (doc.title, len(doc.markdown), doc.quality))
+        # 状态机里 converted 是独立一档（received → converted → published）：
+        # 转换器可能已经往 mirror/ 写了图片/中间态，发布失败时这一档能如实
+        # 反映"只转完、还没发布"，也方便面板按状态筛选待发布素材。
+        db.set_status(doc_id, "converted")
 
         # ④ 发布最终 md（交付物 / 知识库本体）
+        # mirror 是可选段：转换器没写图/中间态时目录不存在，字段留空；
+        # 写过就记相对 store 根的目录名，别让面板/接口拿到恒空字符串。
+        mirror_root = store.root / "mirror" / doc_id
+        mirror_rel = (str(mirror_root.relative_to(store.root)).replace("\\", "/")
+                      if mirror_root.is_dir() else "")
         kb_path = store.publish_kb(doc_id, render_kb_page(doc), title=doc.title)
         db.upsert(doc_id=doc_id, sha256=sha2, kind=doc.kind,
                   source_ref=doc.source_ref, title=doc.title,
                   doc_time=doc.doc_time, raw_path=raw_rel,
-                  mirror_path="", kb_path=kb_path, converter=doc.converter,
+                  mirror_path=mirror_rel, kb_path=kb_path, converter=doc.converter,
                   quality=doc.quality, warnings=doc.warnings, status="published")
         _audit(event="feed_published", kind=doc.kind, doc_id=doc_id,
                title=doc.title, kb_path=kb_path, quality=doc.quality,
                low_quality=doc.low_quality)
-        res.update(ok=True, kb_path=kb_path)
+        res.update(ok=True, kb_path=kb_path, mirror_path=mirror_rel)
         log("[+] 已发布：%s" % kb_path)
         if doc.low_quality:
             # `low_quality` 的语义是"质量分低 **或** 有告警"，两者必须分开说 ——
@@ -630,6 +678,60 @@ def ingest(ref: str, *, kind: str = "", force: bool = False,
     finally:
         if db is not None:                  # dry-run 下没有库可关
             db.close()
+
+
+# ---------------------------------------------------------------------------
+# 对外入口：任何未预期异常都必须落成结构化失败，不能让素材卡在中间态
+# ---------------------------------------------------------------------------
+
+def ingest(ref: str, *, kind: str = "", force: bool = False,
+           dry_run: bool = False, config=None, log=print,
+           data_override: Optional[bytes] = None,
+           notify_too: bool = True) -> dict[str, Any]:
+    """投喂一个输入：底层异常也在最外层兜住并尽量落 `failed` 终态。"""
+    state: dict[str, Any] = {}
+    try:
+        return _ingest_core(
+            ref, kind=kind, force=force, dry_run=dry_run, config=config,
+            log=log, data_override=data_override, notify_too=notify_too,
+            _state=state)
+    except Exception as e:                    # noqa: BLE001 —— 吞的是异常，不是失败
+        msg = "%s: %s" % (type(e).__name__, str(e)[:300])
+        doc_id = str(state.get("doc_id") or "")
+        status_note = ""
+        if doc_id and not dry_run:
+            try:
+                cfg = config or _cfg()
+                _db = MaterialsDB((cfg.feed_paths()["db"]))
+                try:
+                    row = _db.get(doc_id)
+                    if row is not None:
+                        _db.set_status(doc_id, "failed", error=msg, error_kind="io")
+                    else:
+                        status_note = "；登记行尚未建立，无法持久化 failed"
+                finally:
+                    _db.close()
+            except Exception as e2:           # noqa: BLE001 —— 连库都写不了时仍要大声返回
+                status_note = "；写 failed 状态也失败：%s" % str(e2)[:120]
+        res = {
+            "ref": str(ref), "ok": False, "skipped": "", "doc_id": doc_id,
+            "kind": kind, "converter": "", "kb_path": "", "raw_path": "",
+            "title": "", "mirror_path": "", "quality": 0.0, "warnings": [],
+            "error": msg + status_note, "error_kind": "io", "low_quality": False,
+            "dry_run": bool(dry_run),
+        }
+        _audit(event="feed_failed", kind=kind, doc_id=doc_id, error=msg,
+               error_kind="io", retryable=True, ref=str(ref))
+        try:
+            log("[x] 投喂异常：%s" % msg)
+        except Exception:                     # noqa: BLE001
+            pass
+        if notify_too:
+            try:
+                _notify_result(res, log=log)
+            except Exception:                 # noqa: BLE001
+                pass
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -677,11 +779,12 @@ def _reproject(config, log=print) -> dict[str, Any]:
     try:
         from agentmemhub import wiki_index
         from agentmemhub.rag.ingest import open_index
-        from agentmemhub.rag.config import load_settings
+        from agentmemhub.paths import index_db
 
         l2 = (config.wiki.get("out_l2") or "")
         roots = wiki_index.page_roots(l2, config=config)
-        conn = open_index(load_settings().index_db)
+        # 跟随传入的配置对象，而不是进程默认库（slim 轨道下会写到生产库）。
+        conn = open_index(index_db(getattr(config, "data_dir", None)))
         try:
             return wiki_index.project_pages(conn, roots, log=lambda *_: None)
         finally:

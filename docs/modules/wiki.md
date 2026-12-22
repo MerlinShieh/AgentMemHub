@@ -1,4 +1,4 @@
-> 覆盖模块：`agentmemhub/wiki.py`、`agentmemhub/wiki_index.py`、`agentmemhub/wiki_manifest.py`、`agentmemhub/wiki_pending.py`、`agentmemhub/wiki_triggers.py`、`agentmemhub/obsidian.py`、`scripts/wiki_compile.py`、`scripts/wiki_aggregate.py`、`scripts/wiki_linkfix.py`、`scripts/obsidian.py` · 最后核对：2026-09-27 · 上游设计见 [llm-wiki.md](../llm-wiki.md)、[batch-offline-plan.md](../batch-offline-plan.md)、[data-architecture.md](../data-architecture.md)
+> 覆盖模块：`agentmemhub/wiki.py`、`agentmemhub/wiki_index.py`、`agentmemhub/wiki_manifest.py`、`agentmemhub/wiki_pending.py`、`agentmemhub/wiki_triggers.py`、`agentmemhub/obsidian.py`、`scripts/wiki_compile.py`、`scripts/wiki_aggregate.py`、`scripts/wiki_linkfix.py`、`scripts/obsidian.py` · 最后核对：2026-12-17 · 上游设计见 [llm-wiki.md](../llm-wiki.md)、[batch-offline-plan.md](../batch-offline-plan.md)、[data-architecture.md](../data-architecture.md)
 
 ## 1. 职责边界
 
@@ -20,7 +20,7 @@
 | --- | --- |
 | 不做召回排序与融合。wiki 只负责把 L2 页写进召回面（`units` 里 `source='wiki'` / `role='wiki'`），检索、六路通道、价值加权都在别处 | `agentmemhub/rag/`，见 [data-architecture.md](../data-architecture.md) |
 | 不做定时调度。没有后台定时任务、没有 daemon；`update.schedule` 是"写入时补触发已越过的时点档"，一天不写入就一天不触发 | `agentmemhub/wiki_triggers.py` |
-| **不做离线的自动触发**：离线批次（Batch API）**只能手动**跑 `wiki --action batch-run`（一次提交、一次落盘）。实时通路的自动触发是有的（三条规则），但**当前被 `logs/wiki_trigger_state.json` 的 `overrides.enabled=false` 关着**；让离线可自动需要计划里的 M4（`update_mode` 开关）+ M5（触发器改造），**均未开始** | [batch-offline.md](batch-offline.md) §3.4、[batch-offline-plan.md](../batch-offline-plan.md) §13 |
+| 不做**定时**调度（没有 daemon / 钟点轮询）：实时触发看 `wiki.enabled` 与状态文件的 `overrides.enabled`；**离线批次也能自动** —— `wiki.batch.enabled` 打开后由事件驱动的离线规则发起（MCP 启动 / 写入记忆 / 蒸馏收尾 / 任意 CLI 命令触发收割），与实时规则并列、**离线优先 → 实时兜底**；手动 `wiki --action batch-run` 仍可用。开关的当前值以 `wiki --action triggers` 为准。尚未做的是显式选通道的 `wiki.update_mode` 偏好开关（见 [API.md](../API.md) §6.6） | [batch-offline.md](batch-offline.md) §3.4/§3.5、[batch-offline-plan.md](../batch-offline-plan.md) §13 |
 | 不改蒸馏表内容。对 `distilled_memories` 的写入只有两处：软删除写 `wiki_ignore_at`、`drop(mode="hard")` 真删 | `agentmemhub/wiki_pending.py` |
 | 不读源库。两条编译链路与审计都只读索引库（`sqlite3` `file:...?mode=ro`） | 索引库路径来自 `agentmemhub.rag.config.load_settings().index_db` |
 | 不处理"已进 wiki"记忆的删除（页面里的 `[m<id>]` 会变死引用，需要墓碑 + 引用重映射） | [memory-deletion.md](../memory-deletion.md)；`wiki_pending._filter_pending()` 会直接拒绝这类 id |
@@ -91,7 +91,8 @@ agentmemhub wiki --action index-pages --out exports/wiki_work/out_l2_mimo
 | POST | `/api/wiki/pending/restore` | `wiki_pending.restore()` |
 | POST | `/api/wiki/update` | 后台任务 → `wiki.update()`（长任务，已有任务在跑返回 409） |
 | GET / PUT | `/api/wiki/triggers` | `wiki_triggers.status()` / `set_overrides()`（非法字段 422） |
-| POST | `/api/wiki/trigger/run` | `wiki_triggers.run_manual(force=)`，同步 |
+| POST | `/api/wiki/trigger/run` | `wiki_triggers.run_manual(force=)`；提交后台 job，前端轮询进度 |
+| POST | `/api/wiki/trigger/stop` | `wiki_triggers.request_stop()`：写跨进程停止旗标，下一阶段边界收工（没有在跑 → 409） |
 
 ### 2.3 MCP 侧：没有 wiki 工具，只有写入钩子
 
@@ -201,7 +202,7 @@ rag 六路通道召回（kind=page；两阶段召回的第二阶段按 wiki_path
 | `failures.jsonl` | `FailureLog.record()` / `resolve()` | `failures_summary()` / `retry_targets()` / 两个脚本的 `--retry-failed` |
 | `logs/wiki.log`（JSONL 事实流） | 全部 wiki 模块（`logs.audit_wiki()`，全程旁路） | 人 / `agentmemhub.logs.read_wiki_audit()` |
 | `logs/wiki_trigger_state.json` | `wiki_triggers`（标记 + `overrides`） | `wiki_triggers.status()` / `get_effective_config()` |
-| `logs/wiki_update.lock` | `wiki_triggers._file_lock()`（PID + 时间戳） | 跨进程单飞行判定 |
+| `logs/wiki_update.lock` | `run_lock.exclusive_path()`（操作系统字节锁） | 跨进程单飞行判定；不再按内容/PID 猜存活 |
 
 ### 3.2 不能破的不变量
 
@@ -223,14 +224,30 @@ rag 六路通道召回（kind=page；两阶段召回的第二阶段按 wiki_path
    - ⚠️ **元数据必须一起比**：同一路径的外部投喂换了版本（`doc_id` 变）时正文可能一字未动，只比 `text` 会漏掉这次更新（写测试时抓到的反例）。
    - ⚠️ **向量缺失必须单独判**：换模型 / 新建向量表后旧页在新表里没有行，若只看正文就会永远跳过，召回静默失效。
 8. **空页面与点目录绝不进召回面。**正文为空的 md（Obsidian 点击死链会在原地自动新建 0 字节笔记）、`.obsidian/` 与 `.tmp_*` / `.bak_*` 残留目录下的 md，都在 `project_pages()` 里被跳过（计入 `skipped_empty`）。
-9. **跨进程单飞行。**`on_memories_written()` / `run_manual()` 都要过 `_single_flight()`：进程内 `threading.Lock` + 跨进程 `logs/wiki_update.lock`（`O_CREAT|O_EXCL` 原子创建，内容写 PID 与时间戳，超过 `_LOCK_MAX_AGE(3h)` 或持锁进程已死则抢占）。取不到锁不是静默跳过——记 `event="trigger_skip"`。
+9. **跨进程单飞行。**`on_memories_written()` / `run_manual()` 都要过 `_single_flight()`：进程内 `threading.Lock` + 跨进程 `logs/wiki_update.lock`（`run_lock.exclusive_path()` 对文件字节持 OS 锁，进程退出自动释放；不再读取 PID/时间戳或按 3 小时猜过期）。取不到锁不是静默跳过——记 `event="trigger_skip"`。真正执行 `wiki.update()` 还有一层 `run_lock`，覆盖面板/CLI/批量/触发器全部入口。
 10. **域目录名要稳定。**增量更新优先沿用 `manifest_l2.json` 里记录的 `dir`，缺失时按 `_slug(域名)` 在磁盘找同名域目录，仍找不到才新建 `99-<slug>`（早期直接兜底 `99-` 曾导致 L2 目录里躺着 9 个 `99-*` 残留）。全量模式下 `_prune_stale_domain_dirs()` 只清"非隐藏目录 + `%02d-` 数字前缀"的域目录，**partial 模式一个目录都不清**。
 11. **L1 的 `[[相关]]` 不可信。**第一级死链率 15.5%（措辞不一致），L2 只在提示词里把它当"可能相关的主题名"参考，最终 `related` 由 L2 自己重写；`linkfix` 的输出形态固定为 `[[<目标文件名>|<显示文本>]]`——Obsidian 的 `[[X]]` 只按文件名/路径解析，`aliases` 不参与（实测 1136 条按标题写的链接全是死链）。有歧义的名字**宁可去链保留文字**（`[[X]]` → `X`），不猜。
-12. **测试熔断是进程级的。**环境变量 `AGENTMEMHUB_TEST_SANDBOX`（`wiki_triggers.SANDBOX_ENV`）被置位后，`_targets()` 直接抛 `RuntimeError`。它挡的是"活过测试的线程"——`monkeypatch` 撤销之后线程仍会拿到真实配置。
+12. **测试熔断是进程级的。**环境变量 `AGENTMEMHUB_TEST_SANDBOX`（`wiki_triggers.SANDBOX_ENV`）被置位后，`_targets()` 直接抛 `RuntimeError`。它挡的是"活过测试的线程"——`monkeypatch` 撤销之后线程仍会拿到真实配置。**同一道闸对产物目录的扩展见第 16 条**。
 
 > A2 改动点：第 1、2、3、4 条闸门与剔除逻辑都必须覆盖离线提交路径——提交轮不得刷 manifest、不得跑 linkfix，回读轮才写盘；中止判定要能区分"上游降级"与"结果还没回来"（`PendingError`）。
 
 13. **页级增量绝不改写范围外的页。**`scope_pages` 给出后，写盘只替换那几页，其余页**原样搬运**（`_read_kept_pages()` 读文件原文，不重新 `render_page()`）—— 重新渲染会把没打算动的页顺手改一遍，渲染函数一改就全库漂移。新页只用**空闲序号**，绝不重命名保留页（重命名会打断已有的 `[[链接]]`）。页数崩塌判据在 scope 模式按**本轮范围**算，而不是整域页数（整域数会因为"只编了一部分"必然塌，属于误杀）。
+
+14. **L1 输出必须覆盖全部输入。**（2026-11-16 修）`_fill_coverage_gaps()` 在编译后校验：模型**既没成页、也没放进 `unclassified`** 的输入，自动补录进 `unclassified`（带内容摘要），并记 `event="coverage_gap"`。
+
+    背景：实测 1897 条输入里 **39 条被 LLM 直接漏掉** —— 这些记忆在知识库视图里**完全不可见**（召回层仍能命中，但用户是靠 wiki 浏览知识库的）。`unclassified` 本身是合理设计（孤立/过程性记忆不成页），问题在于**模型会漏**，而漏掉的内容无人知晓。
+
+    ⚠️ **`failed_members` 必须排除在补录之外**：它们是组级失败的成员，要走 `failed_ids` 让调用方拒绝写进新基线、留待重试。补录等于谎报"已编译"，下轮 align 会永久掩盖失败（与第 2 条同源、粒度更细）。
+
+15. **L1 文件名必须唯一。**（2026-11-16 修）`_out_stem()` 把 cid 清洗后限长 60 字符，但**超限时不能简单截断**：项目编码是整条路径的转义（如 `--D-work-virtual-projects-second-brain-skill--`），两个不同项目截到同一前缀会**撞成同一个文件、互相覆盖**。
+
+    超限时保留「回退到 `-` 边界的前缀 + 原始 cid 的 md5 前 8 位」，总长仍 ≤ 60；md5 对**原始 cid** 取（不是清洗后的），保证唯一性。实测当前最长 cid 57 字符，尚未触发但已埋下防线。
+
+16. **产物目录在测试里必须不可写。**（2026-12-13 加）`agentmemhub/product_guard.py` 的 `guard()` 挂在四个**写盘入口**上：`wiki.update()`、`wiki_compile.compile_all` / `compile_one`、`wiki_aggregate.run`。沙箱生效（`AGENTMEMHUB_TEST_SANDBOX=1`，session 级 autouse 夹具置位）且目标路径落在 `PROJECT_ROOT/exports` 内即抛 `RuntimeError`。
+
+    与第 12 条互补 —— 那条挡「逃逸线程拿到**真实配置**」，这条挡「测试自己**忘了传 `tmp_path`**」。后者更隐蔽：配置可以是假的、库可以是 tmp 的，只有产物目录一路默认到真实位置。代价不可逆：2026-09-26 真实 `out_l1` 被从 224 页删到 25 页、`manifest_l1.n_inputs` 从 1804 覆盖成 8；而 `_swap_domain_dir()` 的 `.bak_` 还原只能救「单域换入失败」，救不了「整域被当成上一轮残留剪掉」。产物是**花钱跑出来的**（全量 L2 约 ¥6.57、L1+L2 增量约 ¥26）。
+
+    守卫 `tests/test_product_guard.py`（12 例），含一条 meta 断言「真实 L2 产物仍非空且 `index.md` 存在」。
 
 ### 3.3 增量粒度：两级收窄（2026-10-19）
 
@@ -439,7 +456,7 @@ rg '"event": "trigger_check"' logs/wiki.log
 | 失败清单里有 `quota` / `auth` / `model` | `failures_summary().needs_manual == True`、`fatal` 非空 | **停止补跑**，先解决余额 / 密钥 / 模型名，再重试 |
 | 以为"触发没打上标记" | `wiki --action triggers` 的 `in_progress.running == True` | 更新在写完 manifest 之后还有页面层投影（实测 4.5 分钟），期间标记仍是上一轮。看 `update_started_at` 与 `page_index_seconds`，别误判成卡住 |
 | 索引里的链接指向 `.json` | 顶层 `index.md` 的链接后缀 | 以 `.md` 为准枚举页面（`render_index_from_disk()`）；域级索引走另一条路径，别只改一处 |
-| 并发触发互踩 | 日志里出现两份 `run_start` | 跨进程锁没生效或被误删。锁文件是 `logs/wiki_update.lock`；`logs/` 不可写时会退化为不锁（宁可承担并发风险也不让更新整体失效） |
+| 并发触发互踩 | 日志里出现两份 `run_start` | 跨进程锁没生效或被误删。锁文件是 `logs/wiki_update.lock`，由 `run_lock.exclusive_path()` 持 OS 字节锁；打不开锁文件或权限不足时保守 yield False、按并发在跑跳过——宁可少跑一次，也不在锁失效下并发写同一份产物 |
 | 测试里真实产出目录被改 | `RuntimeError: 测试环境禁止解析真实 wiki 产出目录` | 熔断生效。沙箱跑测试时 `AGENTMEMHUB_TEST_SANDBOX=1` 必须置位；新加"起线程/子进程的旁路"时要确认它也被覆盖 |
 
 （待核实：项目约定引用了 `docs/logging.md` 作为"日志事件字典 + 排查剧本"，但本次核对时该文件在磁盘上不存在，因此 §5.1 的事件表是按代码 grep 结果整理的，不是与那份字典对齐后的结果。）
@@ -480,3 +497,15 @@ rg '"event": "trigger_check"' logs/wiki.log
 | 动的旁路会起线程 / 子进程 | 确认 `AGENTMEMHUB_TEST_SANDBOX` 熔断覆盖它（`test_wiki_triggers.py::test_沙箱熔断_进程级拦截真实产出目录`） |
 
 > A2 改动点：离线批处理会改 `scripts/wiki_aggregate.py` 与 `wiki_triggers` 的默认行为，届时 `test_wiki_scripts.py`（细分 runner 接缝用例）与 `test_wiki_triggers.py`（27 个）需要按计划适配；新增回归见 [batch-offline-plan.md](../batch-offline-plan.md) §里程碑。
+
+## 5.4 可靠性兜底（2026-12-17 审计修复）
+
+| 问题 | 现状 |
+| --- | --- |
+| 在线 `wiki.update()` 的 linkfix 没有 try：L2 已写盘、manifest 未刷 → 下轮整批重编 | **已包 try**：`run_fix` 抛异常时 `fix={"error":"类型: 消息"}`，**仍照常 `_verify_links` 并刷新基线**（与离线落盘同口径）；返回 `linkfix.error`，`hints` 提示手跑 `scripts/wiki_linkfix.py`；另记 `logs/wiki.log` 事件 `linkfix_error`（`mode=online/offline`、`ok=false`） |
+| 独立入口 `scripts/wiki_aggregate.py` 的 manifest 没 drop 失败/跳过的域 | 归域后在 `dom_input_ids` 记每域输入 m-id；写盘后对 **未出现在 `written_domains`** 的域把输入并入 `build_manifest("l2", drop_ids=…)`，`manifest` 事件带 `dropped_inputs`。不再把没写成的域当成「已编译」 |
+| 自动触发跑 `wiki.update()` 没传 `should_stop`，`/api/admin/job/cancel` 也管不到（它不在 `web.tasks` 槽里） | `_run_locked` 传 `_should_stop()`：读 `logs/wiki_update.stop` 的 epoch，与本次 `run_started` 比较（比本次早的旧旗标不算）→ 在 `wiki.update` 的四个阶段边界收工；`wiki_triggers.request_stop()` + `POST /api/wiki/trigger/stop` 置旗标，`status()["in_progress"]["stop_requested"]` 可见；面板「请求停止更新」按钮只在更新中显示。**不硬杀**，且取消不算一次成功触发、不消耗额度（`updated=False` 的既有语义） |
+| 锁路径打不开时退化为不锁 | `run_lock.exclusive_path()` 对 mkdir/open 失败都保守 yield False，`_file_lock` 按「有人持锁」处理 → `trigger_skip`，不再并发写同一份产物 |
+
+⚠️ **取消旗标为什么不是 `threading.Event`**：自动触发跑在 MCP 进程的写入钩子线程、手动触发同步跑在 Web 请求线程，
+两者都可能和 Web 进程不是同一个进程；跨进程只能靠文件。旗标带时间戳，旧旗标不会误伤「下一次」更新。

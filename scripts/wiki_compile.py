@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -209,6 +210,34 @@ def _wlog(**kw) -> None:
         pass
 
 
+def _wiki_ignore_clause(conn: sqlite3.Connection) -> str:
+    """编译输入要排除两类记忆：**不进 wiki 的**（`wiki_ignore_at` 非空）与
+    **已显式过期的**（`expires_at` 已到）。
+
+    为什么必须有第一道条件（2026-11-07 修）：`wiki_manifest.build_inputs()` 早就
+    用它算 align 基线，但**编译侧一直没读** —— 于是软删的记忆被 align 判成
+    "不在基线"（不报待更新），真编译时却仍被读进来写进页面，软删在"进不进
+    页面"这件事上等于没生效。同一口径必须两处一致。
+
+    为什么过期也在这里（2026-12-13，P1b-2，设计见 `docs/memory-lifecycle.md` §15）：
+    「到期退出 wiki 编译输入」与「软删不进页面」是**同一个口径**（这个记忆该不该
+    出现在页面里），分散到两处必然漂移 —— 与上面那次事故同源。
+
+    ⚠️ 必须写 `expires_at > 0`：SQLite 里 `0 <= now` 恒真，少写这一句等于**清库**。
+    时间用 SQL 的 `strftime('%s','now')` 而不是 Python 传参：本函数返回的是**纯
+    SQL 片段**（调用方直接拼接），且 epoch 秒与时区无关。
+
+    列的存在性每次现查（与 `wiki_manifest.build_inputs` 同做法）：迁移由写入侧
+    保证，本函数可能先于迁移运行，列不存在说明从没人标记过 → 不过滤即正确语义。
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(distilled_memories)")}
+    clause = " AND wiki_ignore_at IS NULL" if "wiki_ignore_at" in cols else ""
+    if "expires_at" in cols:
+        clause += (" AND (expires_at IS NULL OR expires_at = 0"
+                   " OR expires_at > CAST(strftime('%s','now') AS INTEGER))")
+    return clause
+
+
 def list_sessions(conn: sqlite3.Connection, *, min_n: int = 0,
                   limit: int = 20) -> list[tuple]:
     """列候选会话（按有效蒸馏记忆数降序）。
@@ -219,7 +248,7 @@ def list_sessions(conn: sqlite3.Connection, *, min_n: int = 0,
         "SELECT m.source, m.conversation_id, COUNT(*) n, MAX(u.title)"
         " FROM distilled_memories m"
         " LEFT JOIN units u ON u.src_id = 'dst_' || m.content_hash"
-        " WHERE m.status IN ('new','similar')"
+        " WHERE m.status IN ('new','similar')" + _wiki_ignore_clause(conn) +
         " GROUP BY m.source, m.conversation_id HAVING n >= ?"
         " ORDER BY n DESC LIMIT ?", (min_n, limit)).fetchall()
 
@@ -230,11 +259,13 @@ def load_memories(conn: sqlite3.Connection, source: str,
 
     刻意读 `distilled_memories`（真相源）而非 `units`（召回投影）—— 前者带
     type / confidence / created_at，后者只是检索用的文本层。
+    排除 `wiki_ignore_at` 非空的（软删 / 归档）：它们不该进页面。
     """
     rows = conn.execute(
         "SELECT id, type, confidence, content, created_at, topic"
         " FROM distilled_memories"
         " WHERE source=? AND conversation_id=? AND status IN ('new','similar')"
+        + _wiki_ignore_clause(conn) +
         " ORDER BY created_at, id", (source, conversation_id)).fetchall()
     return [{"id": r[0], "type": r[1], "confidence": r[2], "content": r[3],
              "created_at": r[4], "topic": r[5]} for r in rows]
@@ -514,7 +545,56 @@ def _usage_report(tag: str = "") -> str:
 
 
 def _out_stem(source: str, cid: str) -> str:
-    return "%s__%s" % (source, re.sub(r"[^\w\-]+", "_", cid)[:60])
+    """会话 / 项目 → 输出文件名主干。
+
+    `cid` 可能很长（项目编码是整条路径的转义，如
+    `--D-work-virtual-projects-second-brain-skill--`），而文件名要
+    控制在 60 字符内。**超限时不能简单截断**——两个不同项目截到同一前缀会
+    撞成同一个文件、互相覆盖。
+
+    所以超限时保留「可读前缀 + 全量 cid 的 md5 前 8 位」：
+    - 前缀回退到最近的 `-`，避免把路径段切成半截；
+    - md5 对**原始 cid** 取（不是清洗后的），保证唯一性。
+    """
+    safe = re.sub(r"[^\w\-]+", "_", cid)
+    if len(safe) > 60:
+        digest = hashlib.md5(cid.encode("utf-8")).hexdigest()[:8]
+        head = safe[:51]
+        cut = head.rfind("-")
+        if cut >= 30:                           # 回退到完整路径段边界
+            head = head[:cut]
+        safe = "%s-%s" % (head, digest)
+    return "%s__%s" % (source, safe)
+
+
+def _fill_coverage_gaps(result: dict, mems: list[dict]) -> list[int]:
+    """把模型**漏掉**的输入补进 `unclassified`，返回补录的编号列表。
+
+    实测（2026-11-16，1897 条输入）：**39 条记忆在 L1 页里既没成页、也没进
+    unclassified** —— LLM 直接漏了。被漏掉的记忆在知识库视图里完全不可见
+    （召回层仍能命中，但用户是靠 wiki 浏览知识库的）。这里补上，保证
+    「输入多少条，页面上就能看到多少条」。
+
+    **必须排除 `failed_members`**：那是组级失败的成员，会走 `failed_ids`
+    让调用方拒绝写进新基线、留待重试。若在这里把它们当作"已覆盖"，
+    下次 align 会认为编译过了 → 永久掩盖失败（项目踩过同类坑）。
+
+    返回补录编号（1 起）；空列表表示输出已完整覆盖。
+    """
+    all_nums = set(range(1, len(mems) + 1))
+    covered: set[int] = set()
+    for p in (result.get("pages") or []):
+        covered.update(_norm_nums(p.get("sources") or p.get("_members") or []))
+    unc = result.get("unclassified") or []      # 上游可能给 None，兜一下
+    result["unclassified"] = unc
+    for u in unc:
+        covered.update(_norm_nums([u.get("n")]))
+    failed = set(result.get("failed_members") or [])
+    missing = sorted(all_nums - covered - failed)
+    for n in missing:
+        text = " ".join((mems[n - 1].get("content") or "").split())
+        unc.append({"n": n, "why": "模型未覆盖，自动补录：%s" % text[:80]})
+    return missing
 
 
 def compile_one(db: Path, source: str, cid: str, out_dir: Path,
@@ -524,6 +604,10 @@ def compile_one(db: Path, source: str, cid: str, out_dir: Path,
     每次独立开只读连接（线程安全）；单会话失败只返回 error，不抛出——
     全量跑 200+ 个会话时，一个失败不该中断整批。
     """
+    if write:
+        # 唯一落盘函数：沙箱模式下拒绝写真实 `exports/`（2026-09-26 事故的同源熔断）。
+        from agentmemhub.product_guard import guard
+        guard(out_dir, "L1 产物目录")
     conn = open_ro(db)
     try:
         mems = load_memories(conn, source, cid)
@@ -552,6 +636,14 @@ def compile_one(db: Path, source: str, cid: str, out_dir: Path,
                 "seconds": round(time.time() - t0, 1)}
 
     src_map = {i: ("m%d" % m["id"]) for i, m in enumerate(mems, 1)}
+
+    # 覆盖率闸：模型漏掉的输入补进 unclassified（详见函数 docstring）
+    _missing = _fill_coverage_gaps(result, mems)
+    if _missing:
+        _wlog(event="coverage_gap", script="wiki_compile",
+              target="%s/%s" % (source, cid),
+              missing=len(_missing), total=len(mems))
+
     if write:
         meta = {"title": "%s / %s" % (source, cid), "source": source,
                 "conversation_id": cid, "n_in": len(mems),
@@ -587,6 +679,8 @@ def compile_all(db: Path, out_dir: Path, *, workers: int = 0, limit: int = 0,
     failures：失败清单；单会话失败记一条，成功则把历史失败标记为已解决。
     workers：0 = 用配置 `wiki.workers`（默认 4）；显式传值则覆盖。
     """
+    from agentmemhub.product_guard import guard
+    guard(out_dir, "L1 产物目录")
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     workers = workers or _limits()[3]
@@ -668,18 +762,29 @@ def compile_all(db: Path, out_dir: Path, *, workers: int = 0, limit: int = 0,
           seconds=round(time.time() - t0, 1),
           call_seconds=round(_u.get("seconds", 0.0), 1), usage=_u)
 
-    # 编译清单：记录本次输入快照（id → content_hash + 会话归属）。
-    # 这是 wiki 与 RAG 库对齐的锚 —— 没有它，库后来发生了什么变更 wiki 无从得知
-    # （实测：编译后库改写了 688 条内容、恢复了 163 条输入，wiki 全部无感知）。
-    # 补跑（only 非空）也会走到这里：快照是全库口径，补跑后仍然准确。
+    # 编译清单：记录本次**实际编译成了什么**（不是"库里现在有什么"）。
+    # ⚠️ 这里必须带剔除（2026-12-08 修）：本函数同时是 `wiki.update()` 的 L1 阶段
+    # 与独立 CLI（`--all` / `--retry-failed`）的入口。写成全库快照时，**补跑仍失败**
+    # 的会话会被记进新基线 → 下一次 align 认为"已编译"，这批脏数据永久不再重编
+    # （`build_manifest` 的 docstring 明确警告过这一点）。
+    # `wiki.update()` 之后会再写一次带同样剔除的清单，两者口径一致。
     try:
         from agentmemhub import wiki_manifest as wm
-        mf = wm.build_manifest("l1", db)
+        bad_sessions = {(r.get("source"), r.get("cid")) for r in bad}
+        failed_ids: set[int] = set()
+        for r in results:
+            failed_ids.update(r.get("failed_ids") or [])
+        mf = wm.build_manifest("l1", db, drop_sessions=bad_sessions,
+                               drop_ids=failed_ids)
         wm.write_manifest(wm.manifest_path(out_dir, "l1"), mf)
-        print("\n编译清单已写：%s（输入 %d 条）" % (wm.manifest_path(out_dir, "l1"),
-                                                  mf["n_inputs"]))
+        print("\n编译清单已写：%s（输入 %d 条%s）"
+              % (wm.manifest_path(out_dir, "l1"), mf["n_inputs"],
+                 ("；已剔除 %d 个失败会话 / %d 条失败组的输入"
+                  % (len(bad_sessions), len(failed_ids)))
+                 if (bad_sessions or failed_ids) else ""))
         _wlog(event="manifest", script="wiki_compile", stage="l1",
-              n_inputs=mf["n_inputs"])
+              n_inputs=mf["n_inputs"], dropped_sessions=len(bad_sessions),
+              dropped_ids=len(failed_ids))
     except Exception as e:                      # 旁路：清单失败不碰编译产物
         print("⚠️ 编译清单写入失败（不影响产物）：%s: %s" % (type(e).__name__, e))
     return results

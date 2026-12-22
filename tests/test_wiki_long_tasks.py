@@ -40,7 +40,7 @@ def client(tmp_path, monkeypatch):
         return {"id": "job1", "name": name, "status": "done"}
 
     monkeypatch.setattr(tasks_mod, "submit", _submit)
-    return TestClient(create_app(tmp_path / "admin.db")), calls
+    return TestClient(create_app(tmp_path / "admin.db"), base_url="http://127.0.0.1:8086"), calls
 
 
 def test_增量更新接口_任务函数必须接受emit_meta(client, monkeypatch):
@@ -116,7 +116,7 @@ def test_增量更新_任务一开始就emit可见行(tmp_path, monkeypatch):
 
     monkeypatch.setattr(t, "submit", _submit)
     monkeypatch.setattr(wiki, "update", lambda **kw: {"updated": True})
-    c = TestClient(create_app(tmp_path / "admin.db"))
+    c = TestClient(create_app(tmp_path / "admin.db"), base_url="http://127.0.0.1:8086")
     r = c.post("/api/wiki/update?l1=A&l2=B")
     assert r.status_code == 200, r.text
     assert any("开始增量更新" in x for x in got), got
