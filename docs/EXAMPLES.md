@@ -7,6 +7,11 @@
 
 下面每个场景给 **CLI / Python / SQL** 三种查询方式（SQL 用 `sqlite3 agentmemhub.db` 或 Python `sqlite3` 模块）。
 
+> **4.0 默认设置**：`ingest.enabled: false`，采集默认关闭，`ingest` / `sync` 只提示并以 0 退出。
+> 要查询采集库中的会话，请先在 `agentmemhub.yaml` 设 `ingest.enabled: true` 并启用采集源，再运行
+> `uv run python -m agentmemhub sync`（或 `ingest`）；若只用 MCP/面板写入原子记忆，不需要开启采集，
+> 但那些记忆在索引库而不在本文的采集库 `conversations/events` 表。
+
 ---
 
 ## 1. 有哪些 Agent 被纳入了
@@ -73,20 +78,20 @@ SELECT id, title, cwd, event_count FROM conversations WHERE source = 'hermes' OR
 ## 4. 某个 Agent 下某个会话的完整聊天内容
 
 ```bash
-uv run python -m agentmemhub show hermes 20260812_095807_9c3be0
+uv run python -m agentmemhub show hermes '<会话ID>'
 ```
 
 ```python
 from agentmemhub.store import Store
 store = Store()
-for e in store.get_events("hermes", "20260812_095807_9c3be0"):
+for e in store.get_events("hermes", "<会话ID>"):
     print(e.seq, e.role, e.content or e.tool_name or "")
 ```
 
 ```sql
 -- events 表按 seq 有序，role 区分消息类型
 SELECT seq, role, content, tool_name, tool_output
-FROM events WHERE source='hermes' AND conversation_id='20260812_095807_9c3be0'
+FROM events WHERE source='hermes' AND conversation_id='<会话ID>'
 ORDER BY seq;
 ```
 
@@ -140,9 +145,14 @@ for h in Store().search("登录", source="zcode", role="tool", limit=10):
 ```
 
 ```sql
--- FTS5（英文/词组）；中文可用 LIKE
+-- 中文短词走 LIKE 子串（unicode61 FTS5 对「帮我修复登录页面」中的「登录」不能直接命中）
+SELECT conversation_id, role, content FROM events
+WHERE content LIKE '%登录%'
+ORDER BY time DESC;
+
+-- 英文 / 词组走 FTS5
 SELECT conversation_id, role, content FROM events_fts
-WHERE events_fts MATCH '"登录"';
+WHERE events_fts MATCH '"login"';
 ```
 
 ---

@@ -1,6 +1,6 @@
 {
   "//": "AgentMemHub MCP 记忆网关注册示例（脱敏模板，不含真实路径）。",
-  "//2": "前提：v2.0 起记忆引擎内置于本项目（agentmemhub.rag，进程内直调）——无独立服务、无守护进程；先执行 agentmemhub sync 建立索引即可。网关只转发请求。",
+  "//2": "前提：记忆引擎内置于本项目（agentmemhub.rag，进程内直调）——无独立服务、无守护进程、无鉴权，无需账号登录。首次 memory_save 会自动初始化索引；要从历史会话建索引则设 ingest.enabled: true 后运行 python -m agentmemhub sync。",
   "//3": "传输二选一：stdio=本地个人（Agent 拉起子进程）；http=团队共享（一台机器 --http 常驻，多客户端连同一个引擎）。",
 
   "stdio_local": {
@@ -32,7 +32,7 @@
 
   "http_team": {
     "//": "团队共享：在一台机器/服务器常驻 Streamable HTTP 网关，客户端填 URL：",
-    "//2": "服务端（引擎同样需常驻）：agentmemhub mcp --http --bind 0.0.0.0 --port 9100",
+    "//2": "服务端只需常驻 MCP 网关（引擎随调用方进程加载，无需另起）：python -m agentmemhub mcp --http --bind 0.0.0.0 --port 9100",
     "//3": "注意：--bind 0.0.0.0 会暴露给局域网，请自行做好访问控制；默认只监听 127.0.0.1",
     "zcode": {
       "mcpServers": {

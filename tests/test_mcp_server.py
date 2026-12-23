@@ -197,7 +197,9 @@ def test_memory_stats_online(status, _auth):
     r = _call(h, _req("tools/call", {"name": "memory_stats", "arguments": {}}))
     text = r["result"]["content"][0]["text"]
     assert "在线" in text and "episodes=12" in text
-    assert "all-MiniLM-L6-v2" in text and "完整进化" in text
+    assert "all-MiniLM-L6-v2" in text and "进程内" in text
+    # 内置引擎无守护进程/鉴权面：不能再把旧 HTTP 引擎的“记忆模式/鉴权”展示给 Agent
+    assert "记忆模式" not in text and "鉴权" not in text and "完整进化" not in text
 
 
 @mock.patch.object(engine_api, "auth_state", return_value={})

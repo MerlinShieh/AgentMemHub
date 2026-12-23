@@ -29,7 +29,7 @@
 | ~~**不写 `agentmemhub.yaml`**~~（2026-12-13 推翻） | `PUT /api/config` 已落地：**文本级定点替换**只换该行的值段，注释/键顺序/缩进一个字节不动（不是"程序冲掉注释"——丢注释的是 `yaml.safe_dump` 的整篇重排）。三层保护（键白名单 → 类型范围校验 → 落盘前读回自检）+ `.bak` + 原子写，且每次写回都进 `logs/web.log` 的 `config_change` 审计（2026-12-14）。详见 [config.md](config.md) §8.3 与 [config-editable.md](../config-editable.md) |
 | **不自己实现编译逻辑** | 运维动作都是"调 `wiki.py` / `wiki_batch.py` / `snapshot.py` 的既有入口"，面板只负责包成长任务 + 写日志 + 报进度。业务逻辑留在原模块，面板薄 |
 | **不做页面正文缓存** | 每次请求按需读盘。面板看的是**知识库本身**，"能不能被召回"是投影的事（投影会滞后：实测磁盘 424 页 / 投影 399 行） |
-| **不恢复记忆排除 UI** | 后端能力（`memory_exclusions` 表 + 三条路由 + CLI/MCP）保留，但面板自 P3 起下线，会话列表只做查看/删除/改标题 |
+| **不恢复记忆排除 UI** | 后端能力（`memory_exclusions` 表 + 三条 HTTP 路由）保留，但面板自 P3 起下线；CLI/MCP 不提供入口，会话列表只做查看/删除/改标题 |
 | **不上传数据 / 不用 CDN** | Tailwind、lucide、Chart.js 全部本地化在 `static/vendor/`，断网可用 |
 
 ## 2. 对外入口

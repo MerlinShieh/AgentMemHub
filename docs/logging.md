@@ -297,8 +297,8 @@ wiki 流的错误事件表是 `_WIKI_ERROR_EVENTS = ("page_fail", "run_aborted",
 
 ### 5.8 配置审计（`config_change` 家族，2026-12-14）
 
-`logs/web.log`（面板 `PUT /api/config`）与 `logs/cli.log`（`agentmemhub config set`、
-`scripts/fetch_model.py`）里**唯一带 `event` 字段**的一组，由 `logs.audit_config()` 写。
+`logs/web.log`（面板 `PUT /api/config`）与 `logs/cli.log`（`scripts/fetch_model.py`）
+里**唯一带 `event` 字段**的一组，由 `logs.audit_config()` 写。
 调用点是 `config_write._audit()` 传 `depth=4` —— 不 +1 的话标准头的 `module`/`line`
 会落在 `_audit` 自己那行（恒等值），对排查毫无意义；+1 后指向 `write_key` / `add_model`
 里的审计调用行（这与 §5.7 末尾 feed 流踩过的 `depth` 坑是同一个）。

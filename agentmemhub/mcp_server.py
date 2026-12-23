@@ -4,10 +4,10 @@
 ZCode / OpenCode / Claude Code 等支持 MCP 的 Agent harness 上。
 
 设计原则：
-- 引擎随进程内直调，无守护进程、无端口；
-  本网关**只转发请求、从不拉起或停止引擎**，引擎离线时返回明确错误。
-- 业务复用 engine_api.engine_request（含自动登录），不写本地库：
-  检索/写入全部实时走引擎 HTTP API。
+- 记忆引擎随调用方进程加载，无独立服务、无守护进程、无端口、无鉴权；
+  本网关只做进程内调用，不拉起或停止任何服务，索引/模型不可用时返回明确错误。
+- 检索/读取经 engine_api.engine_request 在进程内派发到 rag_bridge；
+  memory_save 直接写召回 units 与蒸馏账本，不走独立 HTTP 服务。
 - 协议层（JSON-RPC 处理）与传输层分离，两种传输共用同一份逻辑。
 
 传输方式：
@@ -24,7 +24,7 @@ Tools:
 - memory_recent(limit)        最近记忆时间线（/api/v1/traces）
 - memory_stats()              引擎在线状态与记忆概要
 - memory_save(content, tags)  写入一条记忆（直写索引库 + 蒸馏表）
-- memory_score(trace_id, p)   写后即评：打极性分（/api/v1/feedback）
+- memory_score(trace_id, polarity)  按需打极性分（/api/v1/feedback；写后不自动评分）
 - feed_add(input, value, …)   投喂外部素材（path / url / data / text 四种形态）
 - feed_list(status, …)        列已投喂素材（按状态 / 低质量筛）
 - feed_status(doc_id)         素材库健康快照；给 doc_id 看单条详情
@@ -64,7 +64,8 @@ _AGENT = "hermes"
 def _engine_hint() -> str:
     """引擎不可用时的提示（内置引擎随进程启动、无守护进程，多半是索引库或模型未就绪）。"""
     return ("记忆索引不可用——检查 database/session_rag.db 与 models/ 是否就绪；"
-            "首次使用先跑 `agentmemhub sync` 建立索引")
+            "首次使用可直接 memory_save 自动初始化；若要导入历史会话，"
+            "先设 `ingest.enabled: true` 再跑 `python -m agentmemhub sync`")
 
 
 def _auth_hint() -> str:
@@ -217,15 +218,11 @@ def _stats(args: dict) -> str:
     st = engine_api.daemon_status()
     if not st["online"]:
         raise _ToolError(_engine_hint())
-    lines = [f"记忆引擎：在线（{st['base_url']}）"]
+    lines = ["记忆引擎：在线（进程内直读，无独立服务）"]
     s = st.get("summary") or {}
     lines.append(f"- 记忆总量：episodes={s.get('episodes')}，traces={s.get('traces')}")
     lines.append(f"- 语义检索：{'可用（模型 ' + str(s.get('embedding_model')) + '）' if s.get('embedding_ready') else '未就绪'}")
     lines.append(f"- LLM 评分：{'可用' if s.get('llm_available') else '不可用'}")
-    lw = st.get("lightweight")
-    mode = "轻量" if lw is True else ("完整进化" if lw is False else "引擎自管")
-    lines.append(f"- 记忆模式：{mode}")
-    lines.append(f"- 鉴权：{'已通过' if (st.get('auth') or {}).get('authenticated') else '未登录'}")
     return "\n".join(lines)
 
 
@@ -805,7 +802,7 @@ _NOTE_DESC = ("（可选）本次操作的意图/理由——为什么查这个�
 _TOOLS: list[dict] = [
     {
         "name": "memory_search",
-        "description": "从本地记忆引擎语义检索历史记忆。开始新任务、或用户问题涉及之前做过/讨论过的内容时调用。返回相关记忆条目（命中分/层级/摘要）与引擎建议注入上下文。引擎离线时返回明确错误。",
+        "description": "从本地记忆引擎语义检索历史记忆。开始新任务、或用户问题涉及之前做过/讨论过的内容时调用。返回相关记忆条目（命中分/层级/摘要）与引擎建议注入上下文。记忆索引或模型不可用时返回明确错误。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -838,7 +835,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "memory_stats",
-        "description": "查询记忆引擎在线状态、记忆总量（episodes/traces）、语义检索与 LLM 评分可用性、记忆模式与鉴权状态。任何会话开始时先调用它以确认记忆功能可用。",
+        "description": "查询记忆索引是否可用、记忆总量（episodes/traces）、语义检索与 LLM 评分可用性。内置引擎随进程加载、无需登录；任何会话开始时先调用它以确认记忆功能可用。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -947,7 +944,7 @@ _TOOLS: list[dict] = [
     },
     {
         "name": "memory_score",
-        "description": "给已写入的记忆打极性分（写后即评）：positive=值得保留 / neutral=一般 / negative=无价值。通过 feedback 让引擎立即重算该记忆的 value/priority（检索排序生效）。用于 memory_save 之后紧接着评分已保存的记忆。",
+        "description": "给已写入的记忆按需打极性分（写入后默认不自动评分）：positive=值得保留 / neutral=一般 / negative=无价值。通过 feedback 让引擎立即重算该记忆的 value/priority（检索排序生效）。仅在用户明确要求评分或反馈时使用。",
         "inputSchema": {
             "type": "object",
             "properties": {

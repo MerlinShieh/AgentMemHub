@@ -12,8 +12,9 @@
 任务收尾时自查：**本次是否产出了可复用结论（问题解决步骤 / 踩坑解法 / 架构决策 / 关键配置变更）？**
 命中任意一条，必须走 `save-memory` Skill 流程完成持久化，不允许只写 Agent 自己的本地会话记忆：
 
-1. `memory_stats` 探活——不可用时告知用户**建立索引**（本项目内 `uv run python -m agentmemhub sync`；
-   v2.0 起引擎内置、进程内直调，**没有"启动引擎"这个动作、也没有 daemon 可启停**），不硬写；
+1. `memory_stats` 探活——不可用时告知用户检查索引与模型；直接 `memory_save` 会自动初始化新索引，
+   要从历史会话建索引则先设 `ingest.enabled: true` 再运行 `uv run python -m agentmemhub sync`
+   （v2.0 起引擎内置、进程内直调，**没有"启动引擎"这个动作、也没有 daemon 可启停**），不硬写；
 2. `memory_save` 写入自包含结论（背景一句话 + 结论/做法）；
    可用可选参数 `importance` 顺手给档位（`high` 0.8 / `normal` 0.6 / `low` 0.4，
    **不传即 normal**）——用自己的推理直接判断即可，**无需外挂评分模型**：
@@ -181,7 +182,7 @@
   时**不给回跳会话的按钮**（采集库已无该会话，给了就是死链）。
   会话与记忆通过 `session_uid`（全局递增）双向绑定跳转。
 - **测试纪律**：每次改动带测试；bug 修复先写复现测试（红→绿）；
-  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1911 passed / 1 skipped）。
+  `uv run pytest` 全绿是提交门槛（数量以实测为准，当前 1916 passed / 1 skipped）。
   ⚠️ **别并发跑两个 `uv run`**（例如后台跑全量测试、前台又跑脚本）—— uv 会争用环境锁，
   实测导致 10 个毫不相干的测试假失败（snapshot / wiki_triggers），干净重跑即全绿。
   ⚠️ **`monkeypatch` 挡不住「活过测试的线程/子进程」**：MCP 的写入钩子会起 daemon

@@ -360,7 +360,7 @@ _CONFIG_META: dict[str, dict[str, Any]] = {
     },
     "db_path": {
         "type": "str", "readonly": True,
-        "desc": "索引库路径。改了等于换库，只读。",
+        "desc": "采集库 SQLite 路径（默认 <data_dir>/agentmemhub.db）。索引库固定为 <data_dir>/session_rag.db，不由此项切换；只读。",
     },
 }
 

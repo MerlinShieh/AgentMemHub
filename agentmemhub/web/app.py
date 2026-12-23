@@ -2316,11 +2316,11 @@ def create_app(db_path: Path | None = None):
         logs.record(f"提交任务：{name}（id={job['id']}）")
         return JSONResponse({"job": job})
 
-    @app.post("/api/admin/rebuild", summary="补 / 重建向量（长任务）")
+    @app.post("/api/admin/rebuild", summary="补齐缺失向量（长任务，仅 repair）")
     def api_admin_rebuild(mode: str = Query(default="repair",
                                             pattern="^(repair)$",
-                                            description="repair=只补缺失向量；rebuild=全量重算")):
-        """补向量：给缺向量的记忆补嵌（后台任务，逐轮进度）。"""
+                                            description="仅支持 repair=只补缺失向量；全量重嵌用 rag.cli reembed --model")):
+        """补向量：给每个写入模型的缺失向量补嵌（后台任务，逐轮进度）。"""
         from agentmemhub import logs, engine_api
         from agentmemhub.web import tasks
         if engine_api.auth_state() is None:

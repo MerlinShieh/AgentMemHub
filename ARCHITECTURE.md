@@ -28,7 +28,7 @@ AgentMemHub 从所有 Agent Harness（ZCode / OpenCode / Hermes / WorkBuddy / Qw
                                                    ▼
                                     ┌──────────────────────────────┐
                                     │ 索引库 session_rag.db         │
-                                    │ units / unit_vectors / fts    │
+                                    │ units / vec_<model> / FTS     │
                                     │ unit_values(+manual) / feedback│
                                     │ distilled_memories / hashes   │
                                     └──────────────┬───────────────┘
@@ -127,8 +127,9 @@ AgentMemHub/
 - **索引库**（`database/session_rag.db`，可由采集库重建）：
   `units`（原子记忆 + 蒸馏投影 `role='distilled'`、`src_id='dst_<hash>'`、`tags` 标签、
   `updated_at` 写入/改写时刻——注意 `time` 是**事件时间**，两者语义不同）、
-  `unit_vectors`（sqlite-vec）、`units_fts`、`unit_values`（`manual_value` ⭐ 锁定）、
-  `unit_feedback`、`distilled_memories`（蒸馏终稿）、`distill_hashes`（幂等锚）
+  `vec_<model>`（每模型一张 sqlite-vec 表）、`units_fts`、`unit_values`（`manual_value` ⭐ 锁定）、
+  `unit_feedback`、`distilled_memories`（蒸馏终稿）、`distill_hashes`（幂等锚）、
+  `memory_conflicts`（冲突/取代处置）；`units.memory_hash` 是跨双投影的规范内容身份
 
 ### 3. Adapter 架构（adapters/）
 
@@ -148,8 +149,9 @@ ZCode / OpenCode 共享 `SqliteConversationAdapter`；新增 Agent = 一个 adap
   → 页面保位 → 轮次扩展（命中轮自动带上相邻上下文）。
   权威描述见 `docs/data-architecture.md` §4
 - **价值**：`unit_values.value`（反馈演化）+ `manual_value`（用户 ⭐ 锁定，不衰减，优先）
-- **接缝**：`rag_bridge.py` 以原 MemOS 端点语义实现进程内调用，
-  MCP 五工具 / 面板网关 / CLI 三方契约零改动；MemOS 上游已于 v2.8 移除，无回退开关
+- **接缝**：`rag_bridge.py` 以原端点语义实现进程内调用，
+  原有五个记忆工具 / 面板网关 / CLI 契约不变（另新增三个独立 feed 工具）；
+  MemOS 上游已于 v2.8 移除，无回退开关
 
 ### 5. 记忆蒸馏（distill.py）
 
@@ -283,12 +285,14 @@ wiki 第二级的**编译段**可以走厂商离线批处理（MiMo Batch API，
 ## 使用
 
 ```bash
+uv run python -m agentmemhub serve       # 启动本地面板（默认 http://127.0.0.1:8086）
+uv run python -m agentmemhub stats       # 查看采集库的会话/事件统计
+# 4.0 默认关闭采集（ingest.enabled=false）；要导入历史会话时先在 agentmemhub.yaml 设 true：
 python -m agentmemhub ingest            # 提取全部 adapter 并入库
-python -m agentmemhub sync              # 增量同步 + 向量化写入记忆索引（日常入口）
+python -m agentmemhub sync              # 默认增量：采集 + 清洗变更会话 + 向量化（--full/--skip-vectorize/delta 回退不自动清洗）
 python -m agentmemhub distill           # 记忆蒸馏（需配置 llm 段；幂等可重跑）
 python -m agentmemhub search "登录"     # 搜索
-python -m agentmemhub show zcode <id>   # 查看会话 (Markdown)
+python -m agentmemhub show zcode '<会话ID>'   # 查看会话 (Markdown)
 python -m agentmemhub export --format jsonl --out exports/   # 全量导出
-python -m agentmemhub score             # LLM 批量评分（增量优先）
-python -m agentmemhub serve             # 记忆面板 http://127.0.0.1:8086
+python -m agentmemhub score             # LLM 批量评分（当前不生效，入口已隐藏；保留备查）
 ```

@@ -1,6 +1,6 @@
 # AgentMemHub 接口文档
 
-> 适用版本：**v4.0.0**（2026-12-22）
+> 适用版本：**v4.0.0**（2026-12-23）
 > 交互式文档：服务运行时访问 **`/api/docs`**（Swagger UI）与 **`/api/openapi.json`**（OpenAPI 3 schema）。
 > 本文是**人工契约文档** —— 补充 Swagger 里看不到的：分组语义、长任务约定、错误语义、
 > 以及"哪些字段是 Skill / 面板强依赖的"。
@@ -182,7 +182,7 @@ GET  /api/admin/job  →  轮询进度
 
 200 响应：`{"ok": true, "source": "mcp", "message": "记忆已写入（id=mcp_…，imported=1）…"}` 或
 `{"ok": true, "source": "manual", "id": "mcp_…", "message": "已写入手动记忆（只进召回索引，不进蒸馏账本/wiki）"}`。
-400：内容为空 / `source` 非 `mcp|manual` / `importance` 非法；409：内容与已有记忆相同（幂等去重，未重复写入）；503：本次写入未生效且可稍后重试（`imported=0` 但不是重复，`detail` 保留原因，不显示为“内容已存在”）。
+400：内容为空 / `source` 非 `mcp|manual` / `importance` 非法；409：内容与已有记忆相同（幂等去重，未重复写入）；502：`source=manual` 写 units 时底层异常（详情带原因）；503：`source=mcp` 本次写入未生效且可稍后重试（`imported=0` 但不是重复，`detail` 保留原因，不显示为“内容已存在”）。
 两种方式都写 `logs/memory.log`（`audit_memory`，`path=http`，`actor=panel`）。
 `source=mcp` 的索引连接走 `rag_bridge.settings().index_db`（跟随 `config.data_dir`，不是默认 `database/`）。
 
@@ -216,7 +216,7 @@ GET  /api/admin/job  →  轮询进度
 | `POST` | `/api/admin/score` | `limit`, `dryRun` | LLM 批量评分（**当前不生效**，入口已隐藏）|
 | `POST` | `/api/admin/clean` | `source` | 删除系统注入事件 |
 | `POST` | `/api/admin/exclude` | JSON body | 批量排除会话 |
-| `POST` | `/api/admin/rebuild` | `mode`（`repair`/`rebuild`）| 补/重建向量 |
+| `POST` | `/api/admin/rebuild` | `mode`（仅 `repair`，默认）| 给 `rag.write.order` 中各模型补齐缺失向量；`mode=rebuild` 会 422，全量重嵌用 `python -m agentmemhub.rag.cli reembed --model <模型id>` |
 | `GET` | `/api/admin/job` | — | 查当前任务状态 |
 | `POST` | `/api/admin/job/cancel` | `job_id`（空=当前任务）| 请求取消当前长任务（协作式：只置旗标，阶段边界收工；无任务 409）|
 
@@ -226,8 +226,8 @@ GET  /api/admin/job  →  轮询进度
 |---|---|---|
 | `GET` | `/api/wiki/failures` | 失败清单摘要（`out` 必填；`stage` 可选 `l1`/`l2`）|
 | `POST` | `/api/wiki/retry` | **定向补跑**失败项（`out`、`stage`、`src`、`workers`）|
-| `GET` | `/api/wiki/align` | 对齐审计（只读）：**脏多少 + 覆盖缺口**（`out` 必填，`stage`/`db` 可省）|
-| `POST` | `/api/wiki/update` | **增量更新**（长任务）：脏会话重编 L1 + 受影响域重编 L2 |
+| `GET` | `/api/wiki/align` | 对齐审计（只读）：**脏多少 + 覆盖缺口**（`out` 或 `l1`/`l2` 均可省，按配置解析；`stage`/`db` 可省；给 `l1`+`l2` 做两级对齐）|
+| `POST` | `/api/wiki/update` | **增量更新**（长任务）：`l1`、`l2` 均**必填**（两个产出目录）；`db`/`workers` 可省。脏会话重编 L1 + 受影响域重编 L2 |
 | `GET` | `/api/wiki/triggers` | 触发器配置与状态（规则、今日已触发档位、上次更新时间、产出目录）|
 | `PUT` | `/api/wiki/triggers` | 编辑触发规则（运行时 overrides，**不改 yaml**）|
 | `POST` | `/api/wiki/trigger/run` | 手动执行一次检测（`force=` 绕过规则）；需要更新时提交**后台 job** 并返回 `{job}`，不再同步等待 |
@@ -358,8 +358,8 @@ L2 基线仍照常刷新（`logs/wiki.log` 记 `linkfix_error`）。
 | `memory_search` | `query`（必填）、`topK`、`origin`、`note` | 语义检索历史记忆（六路通道融合，见 `data-architecture.md` §4） |
 | `memory_save` | `content`（必填）、`importance`、`tags`、`type`、`topic`、`supersedes`、`source_session_id`、`source_project`、`ttl_days`、`note` | 写入一条记忆；`supersedes` 可声明"本条取代旧条"，`ttl_days` 可声明"到期退出" |
 | `memory_recent` | `limit`、`note` | 最近记忆时间线 |
-| `memory_stats` | `note` | 引擎在线状态与记忆总量 |
-| `memory_score` | `trace_id`、`polarity`、`note` | 给记忆打极性分（**仅用户明确说重要时才用**）|
+| `memory_stats` | `note` | 记忆索引可用性、记忆总量与模型/评分就绪状态 |
+| `memory_score` | `trace_id`、`polarity`、`note` | 给记忆按需打极性分（**写入后不自动评分，仅在用户明确要求评分/反馈时使用**）|
 | `feed_add` | `input`、`value`（必填）、`filename`、`encoding`、`kind`、`force`、`dry_run`、`note` | 投喂外部素材（`path` / `url` / `data` / `text` 四形态）：转译成统一 md，发布到与自有 wiki **并列**的知识库页面层 |
 | `feed_list` | `status`、`low_quality`、`limit`、`note` | 列已投喂素材 —— 回答「我投过什么、哪些要复核」 |
 | `feed_status` | `doc_id`、`note` | 素材库健康快照（状态计数 / 格式白名单 / 产物体检）；给 `doc_id` 看**单条**详情 |
@@ -378,8 +378,8 @@ L2 基线仍照常刷新（`logs/wiki.log` 记 `linkfix_error`）。
   主会话优先于子代理）；推断不出就留空 —— 留空是正常结果，不影响写入与检索。
   ⚠️ **不要让 Agent 为了填它专门多跑一次 shell**：DSH 单次 shell 调用固定约 3.3 秒
   （空命令实测 3.5s），而 `memory_save` 本身中位才 5.9 秒，为溯源多花一半时间是亏的。
-  落库位置：`distilled_memories.source_session_id`（**独立列**，与按日分桶的
-  `conversation_id` 并存 —— 后者只为切小 wiki L1 脏单位，不能拿真实会话顶掉它）。
+  落库位置：`distilled_memories.source_session_id`（**独立列**，与项目分桶的
+  `conversation_id` 并存 —— 后者用于切分 wiki L1 编译单位，不能拿真实会话顶掉它）。
   填充率与来源（`param` / `inferred` / `none`）记在 `logs/memory.log` 的
   `source_session_origin` 字段。
 - `source_project`（2026-11-14 新增，**可选**）：**项目标识，决定记忆归入哪个桶**
@@ -426,8 +426,8 @@ L2 基线仍照常刷新（`logs/wiki.log` 记 `linkfix_error`）。
 
 **feed 三个工具的三条约定**：
 
-- **不依赖记忆引擎**：索引没建好、引擎没起来，投喂照样能用（feed 是本地文件处理，
-  与索引无关）；反之记忆工具此时会返回"引擎未运行"的指引；
+- **不依赖记忆引擎**：索引没建好或模型不可用时，投喂照样能用（feed 是本地文件处理，
+  与索引无关）；反之记忆工具此时会返回"记忆索引不可用"的排障指引；
 - **只给"写入 + 查看"，不给删除**：`retract` / `forget` 仍在 CLI —— 后者的 `--purge`
   会删**不可再生**的原件。低门槛写入、高门槛删除；
 - **过程日志进返回文本，不写 stdout**：MCP 的 stdout 是 JSON-RPC 协议流，
@@ -453,7 +453,9 @@ L2 基线仍照常刷新（`logs/wiki.log` 记 `linkfix_error`）。
 
 ## 五、CLI
 
-见 README「命令行」章节的完整表格。与接口相关的几条运维入口：
+见 README「命令行」章节的完整表格（与 `agentmemhub <命令> --help` 对齐）。全局
+`--config-dir DIR` 必须写在子命令之前（等价 `AGENTMEMHUB_CONFIG_DIR`，优先级低于 `AGENTMEMHUB_CONFIG`、高于项目根默认配置）。
+与接口相关的几条运维入口：
 
 ```bash
 python -m agentmemhub wiki --action failures --out DIR          # 查 wiki 失败清单
@@ -498,7 +500,7 @@ python -m agentmemhub conflicts --resolve 12 --action superseded [--reason 说�
 
 ## 六、接口使用现状（面板未调用的接口）
 
-**2026-12-18 实测**：后端 **79 个 HTTP 路由**，面板前端调用了 **65 个**，
+**2026-12-23 复核**：后端 **79 个 HTTP 路由**，静态脚本识别面板前端调用了 **65 个**，
 **14 个未接**；其中 **54 个能核对到 HTTP 方法一致**（脚本会抓路径附近的
 `method: 'X'`，抓不到就标「方法未核」而不是算作已验证）。复跑一条命令即可对账：
 
@@ -513,15 +515,16 @@ python scripts/audit_frontend_api.py        # 或 --used 连已用的一起列 /
 | **快照** | ✅ **全部接上** | 运维页「快照与回滚」卡：列表 / 立即快照 / 分范围回滚（执行前自动存保护快照），2026-10-23 |
 | 会话 + 记忆排除 | 部分未接 | 记忆排除 UI 已下线（整会话 / 部分轮次 + `exclusions/summary`）；面板改标题等仍在用 |
 | **记忆** | ✅ **全部接上** | 报表 + 单条详情（wiki 溯源浮层）+ 时间线（改走 `GET /api/memories?status=all&sort=time`，不再调 `/api/engine/traces`），2026-10-23 |
-| **配置** | ✅ **已接（可编辑）** | 设置页：按模块分组、带原注释、标出环境变量覆盖；支持 `GET /api/config/schema` 与 `PUT /api/config` 行内编辑（见 §3.8）|
+| **配置** | ✅ **已接（可编辑）** | 设置页：按模块分组、带原注释、标出环境变量覆盖；行内写回走 `PUT /api/config`，`GET /api/config` 已内嵌可编辑键 `schema`；独立 `GET /api/config/schema` 供外部/调试读取（见 §3.8）|
 | 运维 | 部分未接 | `admin/score`（入口已隐藏）/ `admin/exclude` / `admin/rebuild` |
 | 引导与统计 | 部分未接 | 面板走 `/api/bootstrap`（**已含统计**），`stats`/`facets`/`folders` 供外部调用 |
 
 > 逐域的路由数**不写死**（写死就一定会漂 —— 这份表 2026-10-16 那版的结构数字
 > 到 10-22 已经全错）。要精确分组时跑审计脚本的 `--json`。
 
-未接的 11 个**不是缺陷**，而是设计选择（或"等前端统一重做"）—— 但必须写清楚，
-否则下次排查又会当成"未完成"。
+脚本列出的 14 个中，`POST /api/memories/{mid}/expire` 实际已接入（前端用变量拼路径，
+属静态扫描漏检）；剩余多数是**外部调用保留**或**刻意下线 UI**，并不都是缺陷（或"等前端统一重做"）——
+但必须写清楚，否则下次排查又会当成"未完成"。
 
 > ⚠️ **静态扫描一定有漏网**：URL 写在变量里（`` const u = `/api/…`; fetch(u) ``）、
 > 前端用模板串拼路径（`` `/api/conversations/${encodeURIComponent(x)}/…` ``）都可能匹配不到。
@@ -572,7 +575,7 @@ python scripts/audit_frontend_api.py        # 或 --used 连已用的一起列 /
 | `GET /api/engine/traces` | 近期记忆轨迹（保留给外部调用）。**面板当前未调用**：记忆报表的「时间线」弹层改用 `GET /api/memories?status=all&sort=time` 按天展示 | ⬜ 未接 |
 | `GET /api/memories/{mid}` | **单条记忆详情**。wiki 页里 `[m3711]` 点击后的速览浮层用它（含去重链与回跳会话所需的 `has_conversation`）| ✅ wiki 溯源（本轮新增）|
 | `GET /api/config` | **配置视图**：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检，并附 `schema`（可编辑键表）| ✅ 设置页（本轮新增）|
-| `GET /api/config/schema`、`PUT /api/config` | **可编辑配置**（2026-12-13）：只读键表 / 写回一个键。写回是**文本级定点替换**，只动该行值段，注释与键顺序不变；三层校验（白名单 → 类型范围 → 落盘前读回自检）+ `.bak` + 原子写 | ✅ 设置页（2026-12-13 新增）|
+| `GET /api/config/schema`、`PUT /api/config` | **可编辑配置**（2026-12-13）：只读键表 / 写回一个键。写回是**文本级定点替换**，只动该行值段，注释与键顺序不变；三层校验（白名单 → 类型范围 → 落盘前读回自检）+ `.bak` + 原子写 | `PUT` ✅ 设置页（2026-12-13）；独立 `GET /schema` 供外部调用（设置页用 `GET /api/config` 内嵌的 schema）|
 
 ---
 
@@ -690,7 +693,7 @@ PUT /api/feed/formats  {}
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/config` | 配置视图：带原注释、按模块分组、标出被环境变量覆盖的键、与 `agentmemhub.yaml.example` 做键集体检，并附 `schema` |
-| `GET` | `/api/config/schema` | **可编辑键表**：`{ok, file, keys, editable, readonly, live_reload}` |
+| `GET` | `/api/config/schema` | **配置键元数据**：`{editable, file}`；`editable` 是 `{path: meta}` 映射（每项含 `path`/`readonly`/`type`/`restart_required`/`desc`，按需含 `min`/`max`/`enum`）。注意 `editable` 里也可能有 `readonly=true` 的键（如密钥/数据目录），只有 `readonly=false` 才能 PUT；不返回 yaml 值 |
 | `PUT` | `/api/config` | **写回一个键**：body `{path, value}` |
 
 | 返回字段 | 说明 |
@@ -699,7 +702,7 @@ PUT /api/feed/formats  {}
 | `exists` / `lines` | 文件是否存在、行数 |
 | `entries[]` | `{path, key, depth, value_raw, comment, line, is_section}`；`path` 与 `Config.get()` 的点分路径一致，`value_raw` 是 yaml 原文（不反序列化）|
 | `env_overrides[]` | 正在生效的环境变量覆盖：`{path, env, value, active}` |
-| `config_env` | 说明本次实际读的是哪个文件（含"未设置"时的默认值）|
+| `config_env` | 原始环境变量 `AGENTMEMHUB_CONFIG` 的字符串值（未设置时为空串；实际解析到的文件见 `file`）|
 | `drift` | 与 `agentmemhub.yaml.example` 的键集对比，见下 |
 | `schema` | `{path: {type, enum?, min?, max?, readonly, restart_required, desc}}`，未登记的键不在表里（等价只读）|
 
@@ -801,6 +804,21 @@ yaml 是手写维护的；整篇覆盖会连注释一起丢，逐段手工对照
 
 ---
 
+### 3.10 快照与回滚（`/api/snapshots*`）
+
+一份快照包含索引库整库 + 当前配置下的 wiki 产物目录；恢复前会先把当前状态保存为保护快照。
+
+| 方法 | 路径 | 参数 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/snapshots` | — | 列出快照（最新在前）：`id` / 时间 / 原因 / 包含部件 / 大小；同时返回生效的保留上限 `keep`（配置 `snapshot.keep`） |
+| `POST` | `/api/snapshots/create` | `reason`（可选） | 同步创建快照（秒级），返回快照元数据 |
+| `POST` | `/api/snapshots/restore` | `snapshot_id`（必填）；`wiki_only` / `db_only` 互斥且均为可选布尔 | 提交**不可取消的后台 job**；有任务运行中返回 409。两者都不给 = 回滚数据库与 wiki |
+
+恢复使用 SQLite 在线 backup，由 SQLite 协调 WAL/锁；没有 `force` 参数，不按 `-wal/-shm` 是否存在猜占用。
+实际无法恢复时会失败并保留原因，不会把空操作报成成功。`wiki_only` 仍会校验快照内的 DB 备份。
+
+---
+
 ### 6.4 已知的**前端缺口**（后端没问题）
 
 | 接口 | 说明 |
@@ -883,5 +901,5 @@ wiki 第二级编译可以走厂商**离线批处理**（价格是实时的 50%�
   这种自动名（本文档诞生时 31 个端点里多数如此，现已全部补齐 `summary`）。
 - **新增端点请补三样**：装饰器上的 `summary`、每个 Query 参数的 `description`、
   以及本文对应分组的表格行。
-- **响应契约不得破坏**：MCP 五工具与面板网关的字段是 Skill / 前端强依赖
+- **响应契约不得破坏**：MCP 五个记忆工具（另有三个投喂工具，不改旧契约）与面板网关的字段是 Skill / 前端强依赖
   （见 AGENTS.md「架构不变量」）。

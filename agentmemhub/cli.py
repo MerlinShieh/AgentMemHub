@@ -1446,7 +1446,7 @@ def build_parser() -> argparse.ArgumentParser:
     psy = sub.add_parser("sync", help="增量同步：ingest 增量 → 清洗变更会话 → 向量化写入记忆索引")
     psy.add_argument("--source", default="")
     psy.add_argument("--skip-vectorize", dest="skip_vectorize", action="store_true",
-                     help="只采集入库并清洗系统注入事件，跳过向量化阶段")
+                     help="只采集入库并立即返回：不执行系统注入清洗，也不向量化（需要清理时另跑 clean --apply）")
     psy.add_argument("--full", action="store_true",
                      help="强制全量同步（默认按 watermarks 变更集增量处理）")
 
@@ -1471,12 +1471,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     prb = sub.add_parser("rebuild", help="补向量：给缺向量的记忆补嵌（repair；rag 写入即嵌入）")
     prb.add_argument("--mode", default="repair", choices=("repair",),
-                     help="只支持 repair（补缺失向量）；全量重嵌用 `reembed --model`")
+                     help="只支持 repair（补缺失向量）；全量重嵌用 `python -m agentmemhub.rag.cli reembed --model`")
 
     pw = sub.add_parser("weight", help="记忆手动加权：锁定价值分（优先于自动聚合、不衰减）")
     pw.add_argument("ref", help="记忆引用：mcp_* / dst_* / unit:N（见面板或检索结果）")
     pw.add_argument("--value", type=float, default=None,
-                    help="权重 0~1；不传=仅查看当前权重")
+                    help="权重须在 (0,1]；0 会拒绝并提示走生命周期归档；不传=仅查看当前权重")
     pw.add_argument("--clear", action="store_true", help="清除手动加权（回到自动演化）")
 
     pd = sub.add_parser("distill", help="记忆蒸馏：原始会话 → 结构化记忆（LLM 提炼，幂等）")

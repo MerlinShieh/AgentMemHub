@@ -620,10 +620,10 @@ def rebuild_embeddings(mode: str = "repair", limit: int = 500,
     st = settings()
     if mode == "rebuild":
         # 此前这里**什么都不做却返回 `done: True`**（面板/CLI 显示"任务成功"）。
-        # 全量重嵌是 `agentmemhub reembed --model <id>` 的职责（按模型遍历全部
+        # 全量重嵌是 `python -m agentmemhub.rag.cli reembed --model <id>` 的职责（按模型遍历全部
         # units，耗时长且可能花大钱），不该藏在一个"补缺失"的接口里。
         raise ValueError(
-            "rebuild 模式已停用：全量重嵌请用 `agentmemhub reembed --model <id>`；"
+            "rebuild 模式已停用：全量重嵌请用 `python -m agentmemhub.rag.cli reembed --model <id>`；"
             "本接口只做 repair（补缺失向量）")
     conn = _conn()
     try:
